@@ -59,7 +59,7 @@ fn say(e: &InvocationError) -> String {
 }
 
 impl Tg {
-    /// `None` nếu chưa đăng nhập.
+    /// `None` if not signed in.
     pub async fn me(&self) -> Result<Option<Account>, InvocationError> {
         match self.call(&f::users::GetUsers { id: vec![enums::InputUser::UserSelf] }).await {
             Ok(v) => Ok(v.into_iter().find_map(|u| match u {
@@ -75,7 +75,7 @@ impl Tg {
         }
     }
 
-    /// Gọi lại ở đúng DC nếu Telegram bảo tài khoản nằm nơi khác.
+    /// Repeats the call on the right DC if Telegram says the account lives elsewhere.
     async fn migrating<R: tl::RemoteCall>(&self, req: &R) -> Result<R::Return, InvocationError> {
         match self.call(req).await {
             Err(InvocationError::Rpc(e)) if e.code == 303 && e.value.is_some() => {
@@ -96,7 +96,7 @@ impl Tg {
         Ok(Step::Password(tk))
     }
 
-    /// `None`: đã đăng nhập xong.
+    /// `None`: sign-in is complete.
     async fn qr(&self, out: &impl Fn(LoginOut)) -> Result<Option<Step>, InvocationError> {
         let req = f::auth::ExportLoginToken { api_id: self.api_id, api_hash: self.api_hash.clone(), except_ids: vec![] };
         let mut r = self.call(&req).await;
@@ -104,7 +104,7 @@ impl Tg {
             match r {
                 Ok(enums::auth::LoginToken::Token(k)) => {
                     out(LoginOut::Qr(format!("tg://login?token={}", B64.encode(&k.token))));
-                    // `expires` theo giờ server; đồng hồ máy có thể lệch nên chỉ làm mới theo chu kỳ cố định.
+                    // `expires` uses server time and the PC clock may be off, so refresh on a fixed interval only.
                     return Ok(Some(Step::Qr(Instant::now() + Duration::from_secs(25))));
                 }
                 Ok(enums::auth::LoginToken::MigrateTo(m)) => {
@@ -158,7 +158,7 @@ fn is_login_token(u: &UpdatesLike) -> bool {
     }
 }
 
-/// Chạy tới khi đăng nhập xong. Bắt đầu bằng QR, người dùng đổi sang số điện thoại lúc nào cũng được.
+/// Runs until sign-in completes. Starts with a QR code; the user can switch to a phone number at any time.
 pub async fn run_login(
     tg: &Tg,
     updates: &mut Receiver<UpdatesLike>,
@@ -188,7 +188,7 @@ pub async fn run_login(
                 }
                 false
             },
-            i = input.recv() => match i.ok_or_else(|| anyhow!("đã đóng"))? {
+            i = input.recv() => match i.ok_or_else(|| anyhow!("closed"))? {
                 LoginIn::Qr => { step = Step::Qr(Instant::now()); false }
                 LoginIn::Phone(p) => {
                     step = Step::Idle;
@@ -225,7 +225,7 @@ pub async fn run_login(
                     match tg.client().check_password(tk, p.as_bytes()).await {
                         Ok(_) => true,
                         Err(e) => {
-                            // Mỗi lần thử cần tham số SRP mới.
+                            // Every attempt needs fresh SRP parameters.
                             match tg.ask_password(&out).await { Ok(s) => step = s, Err(e) => fail(e) }
                             out(LoginOut::Error(match e {
                                 SignInError::InvalidPassword(_) => t("Mật khẩu không đúng", "Wrong password").into(),

@@ -1,4 +1,4 @@
-//! Ảnh thu nhỏ qua Shell (có cả video, PDF, Office), giải mã qua WIC, bọc khoá bằng DPAPI.
+//! Thumbnails through the Shell (including video, PDF and Office), decoding through WIC, key wrapping with DPAPI.
 use crate::gfx::Pixels;
 use std::path::Path;
 use windows::Win32::Foundation::*;
@@ -10,7 +10,7 @@ use windows::Win32::UI::Shell::*;
 use windows::core::*;
 
 fn com() {
-    // Gọi lại nhiều lần trên cùng luồng là vô hại.
+    // Calling this repeatedly on the same thread is harmless.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -19,10 +19,10 @@ fn wic() -> Result<IWICImagingFactory> {
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
 }
 
-/// JPEG cạnh dài tối đa 320px, hoặc `None` nếu Windows không biết xem trước loại file này.
+/// JPEG with a long side of at most 320px, or `None` if Windows cannot preview this file type.
 pub fn thumbnail(p: &Path) -> Option<Vec<u8>> {
     com();
-    // Shell không nhận đường dẫn có dấu `/`.
+    // The Shell does not accept paths containing `/`.
     let p = &std::path::absolute(p).ok()?;
     let run = || -> Result<Vec<u8>> {
         unsafe {
@@ -66,7 +66,7 @@ pub fn thumbnail(p: &Path) -> Option<Vec<u8>> {
     run().ok().filter(|v| !v.is_empty())
 }
 
-/// Giải mã ảnh, xoay theo EXIF, thu về cạnh dài `max`.
+/// Decodes an image, applies EXIF rotation and scales the long side down to `max`.
 pub fn decode(p: &Path, max: u32) -> Option<Pixels> {
     com();
     let run = || -> Result<Pixels> {
@@ -83,7 +83,7 @@ pub fn decode(p: &Path, max: u32) -> Option<Pixels> {
             let conv = f.CreateFormatConverter()?;
             conv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
             let turn = orientation(&fr).unwrap_or(WICBitmapTransformRotate0);
-            // Bộ xoay đọc nguồn theo thứ tự ngẫu nhiên nên cần ảnh nằm sẵn trong bộ nhớ.
+            // The rotator reads its source in random order, so the image must already be in memory.
             let mem = f.CreateBitmapFromSource(&conv, WICBitmapCacheOnLoad)?;
             let rot = f.CreateBitmapFlipRotator()?;
             rot.Initialize(&mem, turn)?;
@@ -153,7 +153,7 @@ mod thumb_tests {
     fn makes_and_reads_thumbnail() {
         let dir = std::env::temp_dir().join(format!("nexdrive-thumb-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("ảnh.png");
+        let src = dir.join("café.png");
         std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/nexdrive.png"), &src).unwrap();
         let jpg = super::thumbnail(&src).expect("thumbnail");
         assert!(jpg.starts_with(&[0xFF, 0xD8]));

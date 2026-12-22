@@ -1,6 +1,6 @@
-; Bộ cài NexDrive. tools\release.ps1 gọi file này:
-;   makensis /INPUTCHARSET UTF8 /DVERSION=0.1.0 /DEXE=...\NexDrive.exe /DOUT=...\NexDrive-Setup.exe installer\nexdrive.nsi
-; Cài cho riêng người dùng hiện tại nên không cần quyền quản trị.
+; NexDrive installer. Called by tools\release.ps1:
+;   makensis /INPUTCHARSET UTF8 /DVERSION=0.1.1 /DEXE=...\NexDrive.exe /DOUT=...\NexDrive-Setup.exe installer\nexdrive.nsi
+; Installs for the current user only, so no administrator rights are needed.
 Unicode true
 ManifestDPIAware true
 ManifestSupportedOS all
@@ -12,7 +12,7 @@ SetCompressor /SOLID lzma
 !include WinVer.nsh
 !include FileFunc.nsh
 
-; Tên lớp cửa sổ của app (app/src/win.rs); đổi được để thử bộ cài mà không đụng app đang mở.
+; The app's window class (app/src/win.rs); override it to test the installer without touching a running app.
 !ifndef WNDCLASS
   !define WNDCLASS "NexDriveWindow"
 !endif
@@ -50,8 +50,9 @@ VIAddVersionKey /LANG=0 "LegalCopyright" "Apache License 2.0"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 
-!insertmacro MUI_LANGUAGE "Vietnamese"
+; NSIS follows the Windows language and falls back to the first one listed, so English comes first.
 !insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "Vietnamese"
 
 LangString S_APP ${LANG_VIETNAMESE} "NexDrive (bắt buộc)"
 LangString S_APP ${LANG_ENGLISH} "NexDrive (required)"
@@ -66,7 +67,7 @@ LangString M_STUCK ${LANG_ENGLISH} "NexDrive could not be closed. Please close i
 LangString M_DATA ${LANG_VIETNAMESE} "Xoá luôn phiên đăng nhập và dữ liệu NexDrive trên máy này?$\r$\n$\r$\nFile đã tải lên Telegram vẫn còn nguyên. File đang tải lên dở sẽ phải tải lại. Chọn Không nếu bạn định cài lại."
 LangString M_DATA ${LANG_ENGLISH} "Also delete the NexDrive sign-in and data on this PC?$\r$\n$\r$\nFiles already on Telegram are not affected. Unfinished uploads will have to start over. Choose No if you plan to reinstall."
 
-; Đóng app đang mở qua cửa sổ chính, để app tự lưu trạng thái.
+; Closes a running app through its main window so it can save its state.
 !macro CLOSE_APP un
 Function ${un}CloseApp
   FindWindow $0 "${WNDCLASS}"
@@ -87,7 +88,7 @@ stuck:
   MessageBox MB_OK|MB_ICONSTOP "$(M_STUCK)" /SD IDOK
   Abort
 closed:
-  ; Cửa sổ mất trước, tiến trình thoát sau tối đa khoảng 1 giây.
+  ; The window disappears first; the process exits up to about 1 second later.
   Sleep 1500
 done:
 FunctionEnd
@@ -96,8 +97,6 @@ FunctionEnd
 !insertmacro CLOSE_APP "un."
 
 Function .onInit
-  ; Chọn sẵn tiếng Việt; người dùng đổi được ở hộp thoại đầu tiên.
-  StrCpy $LANGUAGE ${LANG_VIETNAMESE}
   !insertmacro MUI_LANGDLL_DISPLAY
   ${IfNot} ${RunningX64}
   ${OrIfNot} ${AtLeastWin10}
@@ -119,6 +118,8 @@ Section "$(S_APP)" SEC_APP
   CreateShortcut "$SMPROGRAMS\NexDrive.lnk" "$INSTDIR\NexDrive.exe"
 
   WriteRegStr HKCU "Software\NexDrive" "InstallDir" "$INSTDIR"
+  ; The app reads this value on first launch (app/src/win.rs).
+  WriteRegStr HKCU "Software\NexDrive" "SetupLanguage" $LANGUAGE
   WriteRegStr HKCU "${UNKEY}" "DisplayName" "NexDrive"
   WriteRegStr HKCU "${UNKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNKEY}" "DisplayIcon" "$INSTDIR\NexDrive.exe"
@@ -139,7 +140,7 @@ SectionEnd
 
 Section "Uninstall"
   Call un.CloseApp
-  ; Chỉ xoá đúng những gì bộ cài đã tạo; thư mục còn file khác thì để nguyên.
+  ; Remove only what the installer created; keep the folder if it contains other files.
   Delete "$INSTDIR\NexDrive.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

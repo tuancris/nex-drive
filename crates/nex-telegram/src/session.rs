@@ -1,4 +1,4 @@
-//! Session trong bộ nhớ, ghi ra file đã được hệ điều hành mã hoá.
+//! In-memory session, written to a file encrypted by the operating system.
 use grammers_session::storages::{MemorySession, MemorySessionError};
 use grammers_session::types::*;
 use grammers_session::{BoxFuture, Session, SessionData};
@@ -59,7 +59,7 @@ impl FileSession {
     }
 
     fn save(&self, d: &Disk) {
-        // Không mã hoá được thì thà bắt đăng nhập lại còn hơn ghi khoá dạng rõ.
+        // If encryption fails, asking for a new sign-in is better than writing the key in plaintext.
         let Some(b) = serde_json::to_vec(d).ok().and_then(|b| (self.protect.seal)(&b)) else { return };
         let tmp = self.path.with_extension("tmp");
         if std::fs::write(&tmp, b).is_ok() {

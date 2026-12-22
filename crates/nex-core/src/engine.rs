@@ -14,7 +14,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::AbortHandle;
 
-/// Dung lượng tối đa của bộ nhớ đệm file xem trước.
+/// Maximum size of the preview file cache.
 const CACHE_LIMIT: u64 = 2 << 30;
 const POLL: Duration = Duration::from_secs(20);
 const BACKUP_EVERY: Duration = Duration::from_secs(300);
@@ -24,11 +24,11 @@ pub enum Cmd {
     List { seq: u64, view: View, sort: SortBy, desc: bool },
     Folders,
     Do(Vec<Op>),
-    /// Xoá hẳn mọi thứ trong thùng rác.
+    /// Permanently deletes everything in the trash.
     EmptyTrash,
     Upload { paths: Vec<PathBuf>, parent: Id },
     Download { ids: Vec<Id>, dir: PathBuf },
-    /// Tải về bộ nhớ đệm rồi báo [`Event::Ready`].
+    /// Downloads to the cache, then reports [`Event::Ready`].
     Fetch { id: Id, purpose: Purpose },
     Thumb(Id),
     Stream(Id),
@@ -54,18 +54,18 @@ pub enum Purpose {
 #[derive(Debug, Clone)]
 pub enum Event {
     List { seq: u64, items: Arc<Vec<Item>>, crumbs: Vec<(Id, String)> },
-    /// Mọi thư mục còn sống, để vẽ hộp chọn nơi chuyển đến.
+    /// Every live folder, for the move destination picker.
     Folders(Vec<Item>),
     Side { albums: Vec<Album>, stats: Stats, backups: Vec<Backup>, encrypted: bool },
     Transfers(TransferList),
-    /// Dữ liệu đã đổi, giao diện nên truy vấn lại.
+    /// The data changed; the UI should query again.
     Changed,
     Thumb { id: Id, path: Option<PathBuf> },
     Ready { id: Id, purpose: Purpose, path: std::result::Result<PathBuf, String> },
     Progress { id: Id, done: u64, total: u64 },
     StreamUrl(String),
     Sync { busy: bool, error: Option<String> },
-    /// Kênh đã mã hoá, máy này chưa có khoá. `true` nếu vừa nhập sai.
+    /// The channel is encrypted and this PC has no key. `true` if a wrong one was just entered.
     NeedKey(bool),
     KeyReady,
     Toast { ok: bool, text: String },
@@ -73,12 +73,12 @@ pub enum Event {
 }
 
 pub type ThumbFn = dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync;
-/// Những việc phụ thuộc hệ điều hành do ứng dụng cung cấp.
+/// OS-specific work supplied by the application.
 pub struct Hooks {
     pub emit: Box<dyn Fn(Event) + Send + Sync>,
-    /// Tạo JPEG thu nhỏ từ file; gọi trên luồng riêng.
+    /// Creates a JPEG thumbnail from a file; called on its own thread.
     pub thumb: Box<ThumbFn>,
-    /// Bọc/mở khoá bằng cơ chế của hệ điều hành (DPAPI trên Windows).
+    /// Wraps/unwraps a key with the operating system's facility (DPAPI on Windows).
     pub protect: fn(&[u8]) -> Option<Vec<u8>>,
     pub unprotect: fn(&[u8]) -> Option<Vec<u8>>,
 }
@@ -95,7 +95,7 @@ pub struct Inner {
     pub(crate) running: Mutex<HashMap<i64, AbortHandle>>,
     pub(crate) live: Mutex<HashMap<i64, Live>>,
     pub(crate) transfers_dirty: AtomicBool,
-    /// Đồng bộ và dựng lại không được chạy chồng nhau.
+    /// Sync and rebuild must not overlap.
     pub(crate) sync_lock: tokio::sync::Mutex<()>,
     fetching: Mutex<HashSet<Id>>,
     thumbs: Semaphore,
@@ -110,7 +110,7 @@ pub struct Live {
     speed: f64,
 }
 
-/// Cửa chung cho mọi request: giới hạn song song, nhớ flood wait, thử lại khi rớt mạng.
+/// Single gate for every request: limits concurrency, remembers flood waits, retries after network drops.
 pub struct Gate {
     sem: Semaphore,
     limit: AtomicU64,
@@ -145,11 +145,11 @@ impl Inner {
                 tokio::time::sleep(Duration::from_secs(wait.min(5) as u64)).await;
                 continue;
             }
-            let permit = g.sem.acquire().await.expect("semaphore không bao giờ đóng");
+            let permit = g.sem.acquire().await.expect("the semaphore is never closed");
             let r = f().await;
             match r {
                 Err(RemoteErr::Flood(s)) => {
-                    // Giảm nửa số request song song, giữ lại ít nhất hai.
+                    // Halve the number of concurrent requests, keeping at least two.
                     let lim = g.limit.load(Ordering::Relaxed);
                     if lim > 2 {
                         permit.forget();
@@ -251,7 +251,7 @@ impl Inner {
         if !f.item.enc {
             jpg = self.call(|| self.remote.thumb(f.vols[0].msg)).await.unwrap_or(None);
         }
-        // Không có ảnh thu nhỏ trên kênh: tự làm từ bản gốc nếu nó đủ nhỏ.
+        // No thumbnail on the channel: make one from the original if it is small enough.
         if jpg.is_none() && f.item.cat == Cat::Image && f.item.size < 24 << 20 {
             let path = self.cached(&f.item, false).await?;
             let me = self.clone();
@@ -262,13 +262,13 @@ impl Inner {
         Ok(Some(p))
     }
 
-    /// File gốc trong bộ nhớ đệm, tải về nếu chưa có.
+    /// The original file in the cache, downloaded if missing.
     async fn cached(self: &Arc<Self>, it: &Item, progress: bool) -> Result<PathBuf> {
         if !safe_id(&it.id) {
             bail!("id")
         }
         let dir = self.dir.join("cache").join(&it.id);
-        // Đuôi file quyết định ứng dụng mở nó, nên giữ tên gốc.
+        // The extension decides which application opens the file, so keep the original name.
         let path = dir.join(safe_name(&it.name));
         if tokio::fs::metadata(&path).await.is_ok_and(|m| m.len() == it.size) {
             return Ok(path);
@@ -289,7 +289,7 @@ impl Inner {
         Ok(path)
     }
 
-    /// Xoá file đệm cũ nhất cho tới khi dưới hạn mức.
+    /// Deletes the oldest cached files until the cache is under its limit.
     fn trim_cache(&self, keep: &str) {
         let _one = self.sizes.lock();
         let Ok(rd) = std::fs::read_dir(self.dir.join("cache")) else { return };
@@ -335,7 +335,7 @@ impl Inner {
         Ok(())
     }
 
-    // ---- xếp hàng ----
+    // ---- queueing ----
 
     fn enqueue_upload(&self, paths: Vec<PathBuf>, parent: Id) -> Result<()> {
         let mut ops = vec![];
@@ -361,7 +361,7 @@ impl Inner {
     fn walk(&self, p: &Path, parent: &str, ops: &mut Vec<Op>, files: &mut Vec<(PathBuf, Id, u64)>, made: &mut HashMap<(Id, String), Id>) {
         let Ok(m) = std::fs::symlink_metadata(p) else { return };
         if m.is_symlink() {
-            return; // junction/symlink có thể tạo vòng lặp
+            return; // junctions/symlinks can create loops
         }
         if m.is_file() {
             files.push((p.to_path_buf(), parent.into(), m.len()));
@@ -436,7 +436,7 @@ impl Inner {
             for (p, par, size) in files {
                 let path = p.to_string_lossy();
                 let mt = std::fs::metadata(&p).map(|m| mtime(&m)).unwrap_or(0);
-                // File vừa ghi xong chưa tới 10 giây có thể còn đang được ghi.
+                // A file written less than 10 seconds ago may still be in use by its writer.
                 if now() - mt >= 10 && self.store.backup_changed(b.id, &path, size, mt)? {
                     let name = p.file_name().unwrap_or_default().to_string_lossy();
                     n += self.store.add_transfer(true, "", &path, &par, &name, size, true)? as u32;
@@ -547,7 +547,7 @@ impl Inner {
             }
             Cmd::SetKey(pass) => {
                 if self.store.key_info()?.is_none() {
-                    // Phải chắc chưa máy nào khác bật khoá, và không còn thao tác cũ chờ gửi.
+                    // Make sure no other device has enabled a key and no older operations are waiting to be sent.
                     self.sync_once().await;
                     if self.store.outbox_len()? > 0 || self.store.cursor()? == 0 && self.store.stats()?.files > 0 {
                         bail!("{}", t("Cần có mạng để bật mã hoá", "You need to be online to enable encryption"));
@@ -594,7 +594,7 @@ impl Inner {
     }
 }
 
-/// ID đến từ kênh và được dùng làm tên file, nên chỉ nhận ký tự an toàn.
+/// IDs come from the channel and are used as file names, so only safe characters are accepted.
 pub(crate) fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
@@ -613,7 +613,7 @@ pub(crate) fn free_path(p: &Path, taken: &HashSet<String>) -> PathBuf {
     (2..).map(|i| p.with_file_name(format!("{stem} ({i}){e}"))).find(|p| !busy(p)).unwrap()
 }
 
-/// Tay cầm để giao diện gửi lệnh. Bỏ nó đi thì mọi tác vụ nền dừng.
+/// Handle the UI uses to send commands. Dropping it stops all background tasks.
 pub struct Engine {
     pub inner: Arc<Inner>,
     rt: Handle,

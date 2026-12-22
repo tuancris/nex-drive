@@ -1,4 +1,4 @@
-//! Nối NexDrive với Telegram qua grammers.
+//! Connects NexDrive to Telegram through grammers.
 mod login;
 mod session;
 mod vault;
@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Số kết nối TCP song song tới cùng một DC; cả nhóm dùng chung một auth key.
+/// Number of parallel TCP connections to one DC; the whole group shares one auth key.
 const CONNS: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -30,19 +30,19 @@ struct Conn {
     handle: SenderPoolHandle,
 }
 
-/// Phiên MTProto đã mở, có thể chưa đăng nhập.
+/// An open MTProto session, possibly not signed in yet.
 pub struct Tg {
     conns: Vec<Conn>,
     next: AtomicUsize,
     pub(crate) session: Arc<FileSession>,
     pub(crate) api_id: i32,
     pub(crate) api_hash: String,
-    /// DC khác DC nhà mà các kết nối đã được cấp quyền.
+    /// DCs other than the home DC where the connections are already authorized.
     imported: tokio::sync::Mutex<Vec<(usize, i32)>>,
 }
 
 impl Tg {
-    /// Phải gọi bên trong runtime tokio.
+    /// Must be called inside a tokio runtime.
     pub fn open(file: &Path, api_id: i32, api_hash: &str, protect: Protect) -> Result<(Arc<Tg>, mpsc::Receiver<UpdatesLike>)> {
         let session = Arc::new(FileSession::open(file, protect));
         let mut conns = vec![];
@@ -80,7 +80,7 @@ impl Tg {
         match tokio::time::timeout(TIMEOUT, c.client.invoke_in_dc(dc, req)).await {
             Ok(r) => r,
             Err(_) => {
-                // Kết nối treo: bỏ nó đi để lần sau mở lại.
+                // The connection hangs: drop it so the next attempt opens a new one.
                 c.handle.disconnect_from_dc(dc);
                 Err(InvocationError::Io(std::io::ErrorKind::TimedOut.into()))
             }
@@ -91,14 +91,14 @@ impl Tg {
         self.on(0, self.home(), req).await
     }
 
-    /// Request truyền dữ liệu: chia đều qua các kết nối, tự xin quyền ở DC khác.
+    /// Data transfer request: spread over the connections, requesting authorization on other DCs as needed.
     pub(crate) async fn bulk<R: tl::RemoteCall>(&self, dc: i32, req: &R) -> Result<R::Return, InvocationError> {
         let home = self.home();
         let i = self.next.fetch_add(1, Ordering::Relaxed) % CONNS;
         if dc == home {
             return self.on(i, dc, req).await;
         }
-        // Khoá của DC lạ do kết nối đầu tạo; dùng riêng nó để các kết nối không ghi đè khoá của nhau.
+        // The first connection creates the key for a foreign DC; use only that one so connections do not overwrite each other's key.
         for again in [true, false] {
             match self.on(0, dc, req).await {
                 Err(e) if again && e.is("AUTH_KEY_UNREGISTERED") => {

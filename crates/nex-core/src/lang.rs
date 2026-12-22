@@ -8,7 +8,7 @@ pub fn set_english(on: bool) {
 pub fn is_english() -> bool {
     EN.load(Ordering::Relaxed)
 }
-/// Chọn chuỗi theo ngôn ngữ đang dùng.
+/// Picks the string for the current UI language.
 pub fn t<'a>(vi: &'a str, en: &'a str) -> &'a str {
     if is_english() { en } else { vi }
 }

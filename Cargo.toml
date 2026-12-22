@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "app"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -21,7 +21,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 [profile.dev]
 debug = "line-tables-only"
 
-# Argon2/BLAKE3 không tối ưu thì test chậm hàng chục lần.
+# Without optimized Argon2/BLAKE3 the tests are dozens of times slower.
 [profile.dev.package."*"]
 opt-level = 2
 debug = false

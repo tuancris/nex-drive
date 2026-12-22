@@ -5,9 +5,9 @@ use unicode_normalization::UnicodeNormalization;
 
 pub type Id = String;
 
-/// Kích thước một phần khi gửi lên mạng; cũng là đơn vị đọc khi tải về.
+/// Size of one part sent over the network; also the read unit when downloading.
 pub const WIRE_CHUNK: u64 = 512 * 1024;
-/// Dung lượng tag của XChaCha20-Poly1305 trong mỗi phần mã hoá.
+/// Size of the XChaCha20-Poly1305 tag in each encrypted part.
 pub const TAG: u64 = 16;
 
 pub fn plain_chunk(enc: bool) -> u64 {
@@ -20,7 +20,7 @@ pub fn now() -> i64 {
 
 pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
-    getrandom::fill(&mut b).expect("hệ điều hành không cấp được số ngẫu nhiên");
+    getrandom::fill(&mut b).expect("the OS could not provide random numbers");
     b
 }
 pub fn new_id() -> Id {
@@ -30,7 +30,7 @@ pub fn random_i64() -> i64 {
     i64::from_le_bytes(random())
 }
 
-/// Thao tác trên cây thư mục. Mọi thao tác đều phát lại được nhiều lần mà không đổi kết quả.
+/// An operation on the folder tree. Every operation can be replayed any number of times with the same result.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "o")]
 pub enum Op {
@@ -42,7 +42,7 @@ pub enum Op {
     Rename { id: Id, name: String },
     #[serde(rename = "st")]
     Star { ids: Vec<Id>, on: bool },
-    /// `ts == 0` nghĩa là khôi phục.
+    /// `ts == 0` means restore.
     #[serde(rename = "tr")]
     Trash { ids: Vec<Id>, ts: i64 },
     #[serde(rename = "rm")]
@@ -55,7 +55,7 @@ pub enum Op {
     AlbumItems { id: Id, ids: Vec<Id>, on: bool },
     #[serde(rename = "key")]
     Key(KeyInfo),
-    /// Thao tác của phiên bản mới hơn: bỏ qua thay vì hỏng cả nhật ký.
+    /// An operation from a newer version: skipped instead of breaking the whole journal.
     #[serde(other)]
     Unknown,
 }
@@ -72,7 +72,7 @@ pub struct Journal {
     pub ops: Vec<Op>,
 }
 
-/// Nằm trong caption của mỗi message chứa file.
+/// Stored in the caption of every message that carries a file.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FileMeta {
     pub id: Id,
@@ -85,7 +85,7 @@ pub struct FileMeta {
     pub hash: String,
     #[serde(default)]
     pub enc: bool,
-    /// Thứ tự phần và tổng số phần.
+    /// Part index and total number of parts.
     pub i: u32,
     pub n: u32,
 }
@@ -207,7 +207,7 @@ pub struct Album {
 pub struct Stats {
     pub files: u64,
     pub bytes: u64,
-    /// Dung lượng theo [`Cat`].
+    /// Size per [`Cat`].
     pub by_cat: [u64; 8],
 }
 
@@ -257,7 +257,7 @@ pub struct TransferList {
     pub flood_secs: i64,
 }
 
-/// Chữ thường, bỏ dấu, để tìm "ha noi" ra "Hà Nội".
+/// Lowercase without diacritics, so "cafe" finds "Café".
 pub fn fold(s: &str) -> String {
     s.nfd()
         .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
@@ -266,7 +266,7 @@ pub fn fold(s: &str) -> String {
         .collect()
 }
 
-/// So sánh tên kiểu Explorer: "ảnh 2" đứng trước "ảnh 10".
+/// Explorer-style name comparison: "photo 2" comes before "photo 10".
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering::Equal;
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
@@ -300,7 +300,7 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Tên lấy từ kênh là dữ liệu không tin cậy: không cho thoát khỏi thư mục đích.
+/// Names from the channel are untrusted: they must not escape the destination folder.
 pub fn safe_name(name: &str) -> String {
     let mut s: String =
         name.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).take(200).collect();

@@ -1,9 +1,10 @@
-//! Cửa sổ Win32: khung tự vẽ, sự kiện, kéo thả, hộp chọn file, clipboard.
+//! Win32 window: custom frame, events, drag and drop, file pickers, clipboard.
 use crate::account::WM_WAKE;
 use crate::ui::{Act, Ui};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
@@ -25,8 +26,8 @@ use windows::core::*;
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
 const TICK: usize = 1;
 
-/// Hộp thoại hệ thống chạy vòng lặp riêng và gọi lại wndproc, nên hành động mở hộp thoại
-/// được chạy khi `Ui` đang bị mượn; các sự kiện lồng vào lúc đó được bỏ qua.
+/// System dialogs run their own message loop and call back into wndproc, so actions that open one
+/// run while `Ui` is borrowed; events nested inside that period are ignored.
 fn with<T>(f: impl FnOnce(&mut Ui) -> T) -> Option<T> {
     UI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.as_mut().map(f)))
 }
@@ -41,7 +42,7 @@ pub enum Show {
     Toggle,
 }
 pub fn show(h: HWND, s: Show) {
-    // Đổi kích thước phát WM_SIZE đồng bộ; gửi qua hàng đợi để không gọi lồng.
+    // Resizing sends WM_SIZE synchronously; post it instead to avoid a nested call.
     let c = match s {
         Show::Min => SC_MINIMIZE,
         Show::Toggle if is_max(h) => SC_RESTORE,
@@ -74,6 +75,29 @@ pub fn system_dark() -> bool {
     }
     v == 0
 }
+/// Language used until the user picks one in the app: the installer's choice, otherwise the Windows display language.
+pub fn default_english() -> bool {
+    let mut buf = [0u16; 16];
+    let mut n = size_of_val(&buf) as u32;
+    let setup = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\NexDrive"),
+            w!("SetupLanguage"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as _),
+            Some(&mut n),
+        )
+    };
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    let setup = setup.is_ok().then(|| String::from_utf16_lossy(&buf[..len])).and_then(|s| s.parse().ok());
+    !is_vietnamese(setup.unwrap_or_else(|| unsafe { GetUserDefaultUILanguage() }))
+}
+/// The low 10 bits of a LANGID are the primary language, the rest is the region.
+fn is_vietnamese(langid: u16) -> bool {
+    langid & 0x3ff == 0x2a
+}
 pub fn dark_frame(h: HWND, dark: bool) {
     let v = BOOL::from(dark);
     unsafe {
@@ -96,7 +120,7 @@ pub fn shell_open(h: HWND, s: &str) {
         ShellExecuteW(Some(h), w!("open"), &HSTRING::from(s), None, None, SW_SHOWNORMAL);
     }
 }
-/// File chạy được thì chỉ hiện trong Explorer, không tự chạy thứ vừa tải từ mạng.
+/// Executable files are only revealed in Explorer; something just downloaded is never launched automatically.
 pub fn open_file(h: HWND, p: &Path) {
     const RISKY: [&str; 22] = [
         "exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "lnk", "reg", "cpl", "jar",
@@ -172,7 +196,7 @@ pub fn paste() -> Option<String> {
     }
 }
 
-// ---- kéo từ Explorer vào ----
+// ---- dragging in from Explorer ----
 
 #[implement(IDropTarget)]
 struct Drop(HWND);
@@ -237,7 +261,7 @@ impl IDropTarget_Impl for Drop_Impl {
     }
 }
 
-// ---- vòng đời cửa sổ ----
+// ---- window lifecycle ----
 
 pub fn run(rt: tokio::runtime::Handle, demo: bool, start: Vec<PathBuf>) -> Result<()> {
     unsafe {
@@ -267,7 +291,7 @@ pub fn run(rt: tokio::runtime::Handle, demo: bool, start: Vec<PathBuf>) -> Resul
         let hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, class, w!("NexDrive"), WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, Some(inst), None)?;
         let ui = Ui::new(hwnd, GetDpiForWindow(hwnd) as f32, rt, demo, start)?;
         UI.with(|u| *u.borrow_mut() = Some(ui));
-        // Một viền kính 1px giữ lại bóng đổ của hệ thống cho cửa sổ tự vẽ.
+        // A 1px glass border keeps the system shadow on a custom-drawn window.
         let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cyTopHeight: 1, ..Default::default() });
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
         let target: IDropTarget = Drop(hwnd).into();
@@ -330,7 +354,7 @@ fn hit_test(h: HWND, l: LPARAM) -> u32 {
     with(|u| {
         let k = 96.0 / u.g.dpi;
         let (x, y) = (p.x as f32 * k, p.y as f32 * k);
-        // Trả HTMAXBUTTON để Windows 11 hiện bảng xếp cửa sổ.
+        // Return HTMAXBUTTON so Windows 11 shows the snap layouts flyout.
         if u.max_rect().has(x, y) && u.viewer.is_none() && u.modal.is_none() {
             HTMAXBUTTON
         } else if u.is_caption(x, y) {
@@ -342,7 +366,7 @@ fn hit_test(h: HWND, l: LPARAM) -> u32 {
     .unwrap_or(HTCLIENT)
 }
 
-/// Như [`go`], nhưng lấy vị trí chuột từ chính sự kiện (cảm ứng và bút không gửi di chuột trước).
+/// Like [`go`], but takes the pointer position from the event itself (touch and pen do not send a move first).
 fn at(h: HWND, l: LPARAM, f: impl FnOnce(&mut Ui)) -> LRESULT {
     let (x, y) = xy(l);
     go(h, |u| {
@@ -352,7 +376,7 @@ fn at(h: HWND, l: LPARAM, f: impl FnOnce(&mut Ui)) -> LRESULT {
     })
 }
 
-/// Chạy một xử lý trên `Ui` rồi vẽ lại.
+/// Runs a handler on `Ui`, then redraws.
 fn go(h: HWND, f: impl FnOnce(&mut Ui)) -> LRESULT {
     with(f);
     redraw(h);
@@ -421,7 +445,7 @@ extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if with(|u| u.wants_tick()).unwrap_or(false) {
                     redraw(h);
                 }
-                // Tin đến trong lúc hộp thoại hệ thống đang mở được lấy ở nhịp sau.
+                // Messages that arrive while a system dialog is open are picked up on a later tick.
                 with(|u| u.pump_if_any());
                 LRESULT(0)
             }
@@ -455,7 +479,7 @@ extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if c < 32 || c == 127 {
                     return LRESULT(0);
                 }
-                // Emoji đến thành hai nửa surrogate.
+                // Emoji arrive as two surrogate halves.
                 if (0xD800..0xDC00).contains(&c) {
                     HIGH.set(c);
                     return LRESULT(0);
@@ -465,7 +489,7 @@ extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 go(h, |u| u.typed(&s))
             }
             WM_IME_STARTCOMPOSITION => {
-                // Đặt cửa sổ gợi ý của bộ gõ ngay dưới ô nhập.
+                // Place the IME candidate window right below the text field.
                 let at = with(|u| {
                     let k = u.g.dpi / 96.0;
                     u.field().map(|(e, _)| POINT { x: (e.area.x * k) as i32, y: ((e.area.y + 8.0) * k) as i32 })
@@ -484,6 +508,19 @@ extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 LRESULT(0)
             }
             _ => DefWindowProcW(h, msg, w, l),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_vietnamese;
+
+    #[test]
+    fn only_vietnamese_windows_gets_vietnamese() {
+        assert!(is_vietnamese(1066)); // vi-VN
+        for other in [1033, 2057, 1036, 1041] {
+            assert!(!is_vietnamese(other)); // en-US, en-GB, fr-FR, ja-JP
         }
     }
 }

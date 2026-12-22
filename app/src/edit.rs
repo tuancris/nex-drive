@@ -1,4 +1,4 @@
-//! Ô nhập một dòng: con trỏ, vùng chọn, clipboard.
+//! Single-line text field: caret, selection, clipboard.
 use crate::gfx::*;
 use crate::theme::Theme;
 
@@ -34,7 +34,7 @@ impl Edit {
     pub fn get(&self) -> String {
         self.text.iter().collect()
     }
-    /// Chọn phần tên, chừa đuôi file.
+    /// Selects the name and leaves the file extension out.
     pub fn select_stem(&mut self) {
         self.sel = 0;
         self.at = self.text.iter().rposition(|c| *c == '.').filter(|i| *i > 0).unwrap_or(self.text.len());
@@ -58,7 +58,7 @@ impl Edit {
         self.sel = 0;
         self.at = self.text.len();
     }
-    /// `true` nếu nội dung đổi.
+    /// `true` if the text changed.
     pub fn back(&mut self, fwd: bool, word: bool) -> bool {
         if self.at == self.sel {
             let to = self.step(if fwd { 1 } else { -1 }, word);

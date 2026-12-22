@@ -1,4 +1,4 @@
-"""Vẽ lại icon NexDrive và ảnh của bộ cài: python assets/make_icon.py"""
+"""Redraw the NexDrive icon and the installer image: python assets/make_icon.py"""
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
@@ -21,7 +21,7 @@ out = Path(__file__).parent
 im.resize((256, 256), Image.LANCZOS).save(out / "nexdrive.png")
 im.save(out / "nexdrive.ico", sizes=[(s, s) for s in (16, 20, 24, 32, 48, 64, 128, 256)])
 
-# Ảnh dọc ở trang chào của bộ cài (164x314 ở mức phóng 100%, vẽ gấp đôi cho màn hình nét).
+# Side image for the installer's welcome page (164x314 at 100% scale, drawn at twice the size for sharp screens).
 W, H = 328, 628
 g = Image.linear_gradient("L").resize((W, H))
 side = Image.composite(Image.new("RGB", (W, H), b), Image.new("RGB", (W, H), a), g)

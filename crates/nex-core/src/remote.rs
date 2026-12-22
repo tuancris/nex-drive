@@ -3,13 +3,13 @@ use std::fmt;
 
 #[derive(Debug, Clone)]
 pub enum RemoteErr {
-    /// Phải chờ từng này giây.
+    /// Must wait this many seconds.
     Flood(u64),
-    /// Phiên đăng nhập không còn hiệu lực.
+    /// The session is no longer valid.
     Auth,
-    /// Server đã bỏ các phần upload dở.
+    /// The server dropped the unfinished upload parts.
     PartsExpired,
-    /// Message đã gửi trước đó với cùng `random_id`.
+    /// A message with the same `random_id` was already sent.
     Duplicate,
     NotFound,
     Net(String),
@@ -37,7 +37,7 @@ pub struct RemoteMsg {
     pub id: i32,
     pub date: i64,
     pub text: String,
-    /// Tên và dung lượng nếu message có file.
+    /// Name and size if the message has a file.
     pub file: Option<(String, u64)>,
 }
 
@@ -50,19 +50,19 @@ pub struct Uploaded {
     pub mime: String,
 }
 
-/// Một kênh lưu trữ dạng nhật ký: message có ID tăng dần, chỉ ghi thêm và xoá.
+/// A log-style storage channel: messages have increasing IDs and can only be appended or deleted.
 #[async_trait]
 pub trait Remote: Send + Sync + 'static {
-    /// Tối đa 100 message mới nhất có `min_id < id < before` (`before == 0`: từ mới nhất), giảm dần theo ID.
+    /// Up to 100 of the newest messages with `min_id < id < before` (`before == 0`: from the newest), in descending ID order.
     async fn history(&self, min_id: i32, before: i32) -> RResult<Vec<RemoteMsg>>;
     async fn send_text(&self, text: &str, random_id: i64) -> RResult<()>;
     async fn save_part(&self, file_id: i64, part: i32, total: i32, big: bool, bytes: Vec<u8>) -> RResult<()>;
     async fn send_file(&self, up: &Uploaded, caption: &str, thumb: Option<Vec<u8>>, random_id: i64) -> RResult<i32>;
-    /// `offset` là bội của 512 KiB; trả về tối đa 512 KiB.
+    /// `offset` is a multiple of 512 KiB; returns at most 512 KiB.
     async fn read(&self, msg: i32, offset: u64) -> RResult<Vec<u8>>;
     async fn thumb(&self, msg: i32) -> RResult<Option<Vec<u8>>>;
     async fn delete(&self, msgs: &[i32]) -> RResult<()>;
-    /// Số phần 512 KiB tối đa trong một file.
+    /// Maximum number of 512 KiB parts in one file.
     fn max_parts(&self) -> u32;
     async fn logout(&self) {}
 }

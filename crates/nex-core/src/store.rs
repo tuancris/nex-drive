@@ -1,4 +1,4 @@
-//! Bản chiếu SQLite của kênh. Mất file này thì dựng lại được từ kênh.
+//! SQLite projection of the channel. If this file is lost it can be rebuilt from the channel.
 use crate::model::*;
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -37,11 +37,11 @@ CREATE TABLE IF NOT EXISTS backup_files(backup INTEGER NOT NULL, path TEXT NOT N
 PRAGMA user_version = 1;
 ";
 
-/// Mọi mục nằm trong thùng rác, kể cả con cháu của thư mục đã xoá.
+/// Every item in the trash, including descendants of deleted folders.
 const DEAD: &str = "WITH RECURSIVE dead(id) AS (SELECT id FROM nodes WHERE trashed > 0
   UNION SELECT n.id FROM nodes n JOIN dead d ON n.parent = d.id) ";
 const COLS: &str = "n.id, n.parent, n.cat, n.name, n.size, n.mtime, n.created, n.starred, n.trashed, n.enc";
-/// Ẩn file nhiều phần mà kênh chưa có đủ phần (đang tải lên dở).
+/// Hides multi-part files whose parts are not all on the channel yet (upload in progress).
 const WHOLE: &str = "(n.vols <= 1 OR (SELECT COUNT(*) FROM vols v WHERE v.node = n.id) = n.vols)";
 const MAX_DEPTH: usize = 256;
 
@@ -61,7 +61,7 @@ pub struct SnapNode {
     pub t: i64,
     pub x: bool,
     pub v: u32,
-    /// (thứ tự, message, dung lượng)
+    /// (index, message, size)
     pub l: Vec<(u32, i32, u64)>,
 }
 #[derive(Serialize, Deserialize)]
@@ -125,7 +125,7 @@ fn get(c: &Connection, id: &str) -> rusqlite::Result<Option<Item>> {
     c.query_row(&format!("SELECT {COLS} FROM nodes n WHERE id = ?1"), [id], item).optional()
 }
 
-/// `a` có nằm trên đường từ `node` lên gốc không (tính cả chính nó).
+/// Whether `a` is on the path from `node` to the root (including `node` itself).
 fn is_ancestor(c: &Connection, a: &str, node: &str) -> rusqlite::Result<bool> {
     let mut cur = node.to_string();
     for _ in 0..MAX_DEPTH {
@@ -149,7 +149,7 @@ fn subtree(c: &Connection, id: &str) -> rusqlite::Result<Vec<Id>> {
     .collect()
 }
 
-/// Áp một thao tác. Trả về `true` nếu bị từ chối vì tạo vòng lặp thư mục.
+/// Applies one operation. Returns `true` if it was rejected for creating a folder cycle.
 fn apply(c: &Connection, op: &Op) -> rusqlite::Result<bool> {
     let mut rejected = false;
     match op {
@@ -215,7 +215,7 @@ fn apply(c: &Connection, op: &Op) -> rusqlite::Result<bool> {
             }
         }
         Op::Key(k) => {
-            // Khoá đầu tiên trong nhật ký thắng, nếu không hai máy bật cùng lúc sẽ lệch khoá.
+            // The first key in the journal wins; otherwise two devices enabling it at once would end up with different keys.
             c.execute("INSERT OR IGNORE INTO meta VALUES('key', ?1)", [serde_json::to_string(k).unwrap()])?;
         }
         Op::Unknown => {}
@@ -236,7 +236,7 @@ fn apply_file(c: &Connection, m: &FileMeta, msg: i32, wire: u64) -> rusqlite::Re
     Ok(())
 }
 
-/// Một message đã giải mã, sẵn sàng áp vào kho.
+/// A decrypted message, ready to be applied to the store.
 pub enum Entry {
     Journal(Journal),
     File(FileMeta, u64),
@@ -265,13 +265,13 @@ impl Store {
         Ok(self.meta("key")?.and_then(|v| serde_json::from_str(&v).ok()))
     }
 
-    // ---- nhật ký ----
+    // ---- journal ----
 
-    /// Áp ngay trên máy và xếp hàng chờ ghi lên kênh, trong cùng một giao dịch.
+    /// Applies locally and queues for writing to the channel, in a single transaction.
     pub fn commit(&self, ops: Vec<Op>) -> Result<()> {
         let mut c = self.0.lock();
         let tx = c.transaction()?;
-        // Cắt nhỏ để một message không vượt 4096 ký tự, kể cả khi mã hoá.
+        // Split up so a message never exceeds 4096 characters, even when encrypted.
         let mut small = Vec::new();
         for op in ops {
             let split = |ids: Vec<Id>, f: &dyn Fn(Vec<Id>) -> Op| ids.chunks(60).map(|c| f(c.to_vec())).collect::<Vec<_>>();
@@ -299,7 +299,7 @@ impl Store {
         for op in small {
             apply(&tx, &op)?;
             let n = serde_json::to_string(&op)?.len();
-            // Thao tác bật khoá phải đi riêng vì message đó không mã hoá.
+            // The operation that enables the key must go alone because its message is not encrypted.
             if len + n > 2400 || matches!(op, Op::Key(_)) {
                 flush(&mut batch)?;
                 len = 0;
@@ -312,7 +312,7 @@ impl Store {
         Ok(())
     }
 
-    /// (seq, id lô, random_id, thao tác)
+    /// (seq, batch id, random_id, operations)
     pub fn outbox_next(&self) -> Result<Option<(i64, Id, i64, Vec<Op>)>> {
         let r = self
             .0
@@ -334,8 +334,8 @@ impl Store {
         Ok(self.0.lock().query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?)
     }
 
-    /// Áp các message theo đúng thứ tự trong kênh, rồi phủ lại thao tác trên máy chưa thấy trong kênh.
-    /// Trả về (có thay đổi, cần dựng lại).
+    /// Applies messages in channel order, then reapplies local operations not yet seen on the channel.
+    /// Returns (changed, needs rebuild).
     pub fn apply_log(&self, entries: &[(i32, Entry)], cursor: i32) -> Result<(bool, bool)> {
         let mut c = self.0.lock();
         let tx = c.transaction()?;
@@ -367,7 +367,7 @@ impl Store {
         Ok((changed || rejected, rejected))
     }
 
-    /// Xoá phần chiếu từ kênh; giữ hàng đợi truyền, cấu hình sao lưu và thao tác chưa gửi.
+    /// Clears what was projected from the channel; keeps the transfer queue, backup settings and unsent operations.
     pub fn reset_projection(&self) -> Result<()> {
         let mut c = self.0.lock();
         let tx = c.transaction()?;
@@ -456,7 +456,7 @@ impl Store {
         Ok(())
     }
 
-    // ---- truy vấn ----
+    // ---- queries ----
 
     pub fn item(&self, id: &str) -> Result<Option<Item>> {
         Ok(get(&self.0.lock(), id)?)
@@ -469,7 +469,7 @@ impl Store {
         };
         let live = format!("n.id NOT IN (SELECT id FROM dead) AND {WHOLE}");
         let mut out = match v {
-            // Mục mồ côi (thư mục cha đã bị máy khác xoá hẳn) hiện ở gốc thay vì biến mất.
+            // Orphaned items (parent folder purged by another device) show up at the root instead of disappearing.
             View::Folder(id) if id.is_empty() => run(
                 format!(
                     "SELECT {COLS} FROM nodes n WHERE n.trashed = 0 AND (n.parent = '' OR NOT EXISTS
@@ -519,7 +519,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Đường dẫn từ gốc tới `id`, gồm cả `id`.
+    /// Path from the root to `id`, including `id`.
     pub fn crumbs(&self, id: &str) -> Result<Vec<(Id, String)>> {
         let c = self.0.lock();
         let mut out = vec![];
@@ -537,7 +537,7 @@ impl Store {
         Ok(id.is_empty() || self.item(id)?.is_some_and(|i| i.is_folder()))
     }
 
-    /// (con, là thư mục) để dựng cây khi tải cả thư mục.
+    /// (child, is folder), used to build the tree when downloading a whole folder.
     pub fn children(&self, id: &str) -> Result<Vec<Item>> {
         let c = self.0.lock();
         let sql = format!("SELECT {COLS} FROM nodes n WHERE n.parent = ?1 AND n.trashed = 0 AND {WHOLE}");
@@ -557,7 +557,7 @@ impl Store {
             .optional()?)
     }
 
-    /// "a.txt" → "a (2).txt" nếu trùng tên trong cùng thư mục.
+    /// "a.txt" → "a (2).txt" if the name is taken in the same folder.
     pub fn free_name(&self, parent: &str, name: &str) -> Result<String> {
         let (stem, e) = match name.rsplit_once('.') {
             Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
@@ -625,12 +625,12 @@ impl Store {
         Ok(s)
     }
 
-    // ---- truyền file ----
+    // ---- transfers ----
 
     #[allow(clippy::too_many_arguments)]
     pub fn add_transfer(&self, up: bool, node: &str, path: &str, parent: &str, name: &str, size: u64, replace: bool) -> Result<bool> {
         let c = self.0.lock();
-        // Thêm lại một việc đang lỗi thì coi như thử lại.
+        // Adding a failed job again counts as a retry.
         c.execute(
             "UPDATE transfers SET state = 0, error = '' WHERE up = ?1 AND path = ?2 AND parent = ?3 AND state = 4",
             params![up, path, parent],
@@ -641,7 +641,7 @@ impl Store {
             params![up, node, path, parent, name, size as i64, replace],
         )? > 0)
     }
-    /// Lấy việc kế tiếp và đánh dấu đang chạy.
+    /// Takes the next job and marks it as running.
     pub fn next_transfer(&self) -> Result<Option<TRow>> {
         let c = self.0.lock();
         let r = c
@@ -677,7 +677,7 @@ impl Store {
         )?;
         Ok(())
     }
-    /// Chỉ đổi khi trạng thái hiện tại nằm trong `from`, để kết quả muộn không đè lệnh của người dùng.
+    /// Only changes if the current state is in `from`, so a late result cannot override a user command.
     pub fn set_tstate(&self, id: Option<i64>, from: &[TState], to: TState, err: &str) -> Result<usize> {
         let from: Vec<String> = from.iter().map(|s| (*s as u8).to_string()).collect();
         Ok(self.0.lock().execute(
@@ -691,7 +691,7 @@ impl Store {
     }
     pub fn drop_transfer(&self, id: i64) -> Result<Option<(bool, String)>> {
         let c = self.0.lock();
-        // Các phần đã gửi của một file chưa xong sẽ thành rác trong kênh nếu không xoá.
+        // Parts already sent for an unfinished file would become garbage on the channel if not deleted.
         c.execute(
             "INSERT OR IGNORE INTO doomed SELECT p.msg FROM tparts p JOIN transfers t ON t.id = p.transfer
              WHERE t.id = ?1 AND t.up = 1 AND t.state <> 3 AND p.msg > 0",
@@ -757,7 +757,7 @@ impl Store {
             .optional()?)
     }
     pub fn save_tpart(&self, t: i64, vol: u32, p: &TPart) -> Result<()> {
-        // Nếu transfer vừa bị huỷ thì không được ghi lại phần của nó.
+        // If the transfer was just canceled, its parts must not be recorded again.
         self.0.lock().execute(
             "INSERT OR REPLACE INTO tparts SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(SELECT 1 FROM transfers WHERE id = ?1)",
             params![t, vol, p.file_id, p.rid, p.bits, p.msg],
@@ -771,7 +771,7 @@ impl Store {
         Ok(())
     }
 
-    // ---- sao lưu ----
+    // ---- backup ----
 
     pub fn backups(&self) -> Result<Vec<Backup>> {
         let c = self.0.lock();
@@ -793,7 +793,7 @@ impl Store {
         self.0.lock().execute("UPDATE backups SET last = ?2 WHERE id = ?1", params![id, now()])?;
         Ok(())
     }
-    /// `true` nếu file mới hoặc đã đổi so với lần quét trước.
+    /// `true` if the file is new or changed since the last scan.
     pub fn backup_changed(&self, id: i64, path: &str, size: u64, mtime: i64) -> Result<bool> {
         let same: bool = self.0.lock().query_row(
             "SELECT EXISTS(SELECT 1 FROM backup_files WHERE backup=?1 AND path=?2 AND size=?3 AND mtime=?4)",

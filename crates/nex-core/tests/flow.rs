@@ -1,4 +1,4 @@
-//! Chạy cả engine trên kênh giả lập: những gì người dùng làm, từ đầu tới cuối.
+//! Runs the whole engine on a simulated channel: what users do, end to end.
 use nex_core::local::LocalRemote;
 use nex_core::*;
 use std::path::{Path, PathBuf};
@@ -40,12 +40,12 @@ impl Dev {
     async fn until(&self, what: &str, f: impl Fn(&Dev) -> bool) {
         let t = Instant::now();
         while !f(self) {
-            assert!(t.elapsed() < Duration::from_secs(20), "quá giờ: {what}; {:?}", self.e.inner.store.transfers());
+            assert!(t.elapsed() < Duration::from_secs(20), "timed out: {what}; {:?}", self.e.inner.store.transfers());
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
     async fn idle(&self) {
-        self.until("hàng đợi trống", |d| {
+        self.until("queue empty", |d| {
             let t = d.e.inner.store.transfers().unwrap();
             assert_eq!(t.failed, 0, "{:?}", t.rows);
             t.active + t.queued == 0
@@ -54,7 +54,7 @@ impl Dev {
     }
     async fn synced(&self) {
         self.e.send(Cmd::Sync);
-        self.until("đồng bộ", |d| d.e.inner.store.outbox_len().unwrap() == 0).await;
+        self.until("synced", |d| d.e.inner.store.outbox_len().unwrap() == 0).await;
     }
     async fn event(&self, f: impl Fn(&Event) -> bool) -> Event {
         let t = Instant::now();
@@ -64,7 +64,7 @@ impl Dev {
                     return e;
                 }
             }
-            assert!(t.elapsed() < Duration::from_secs(20), "không thấy sự kiện");
+            assert!(t.elapsed() < Duration::from_secs(20), "event not seen");
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
@@ -99,33 +99,33 @@ fn futures_block(r: &LocalRemote) -> Vec<RemoteMsgLite> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn upload_split_download_rebuild() {
-    let (t, r) = kit(3); // mỗi tập 1,5 MB
-    let src = t.path().join("Ảnh cưới");
+    let (t, r) = kit(3); // 1.5 MB per volume
+    let src = t.path().join("Café photos");
     let big = data(4 * MB + 123, 1);
     put(&src, "to.bin", &big);
-    put(&src, "phụ/nhỏ.txt", b"xin chao");
+    put(&src, "extra/résumé.txt", b"hello");
     let a = dev(&t.path().join("a"), &r);
     a.e.send(Cmd::Upload { paths: vec![src.clone()], parent: String::new() });
-    a.until("có file", |d| d.ls(View::Search("nho".into())).len() == 1 && d.ls(View::Search("to.bin".into())).len() == 1).await;
+    a.until("file present", |d| d.ls(View::Search("resume".into())).len() == 1 && d.ls(View::Search("to.bin".into())).len() == 1).await;
     a.idle().await;
     a.synced().await;
-    assert_eq!(a.root(), ["Ảnh cưới"]);
+    assert_eq!(a.root(), ["Café photos"]);
     assert_eq!(a.e.inner.store.file(&a.id("to.bin")).unwrap().unwrap().vols.len(), 3);
 
-    a.e.send(Cmd::Do(vec![Op::Rename { id: a.id("to.bin"), name: "đổi.bin".into() }]));
-    a.until("đổi tên", |d| !d.ls(View::Search("doi".into())).is_empty()).await;
+    a.e.send(Cmd::Do(vec![Op::Rename { id: a.id("to.bin"), name: "Überblick.bin".into() }]));
+    a.until("renamed", |d| !d.ls(View::Search("uber".into())).is_empty()).await;
     a.synced().await;
 
-    // Máy thứ hai, DB trống: dựng lại hoàn toàn từ kênh.
+    // Second device with an empty DB: rebuilt entirely from the channel.
     let b = dev(&t.path().join("b"), &r);
-    b.until("dựng lại", |d| d.ls(View::Search("doi.bin".into())).len() == 1).await;
+    b.until("rebuilt", |d| d.ls(View::Search("uberblick.bin".into())).len() == 1).await;
     let out = t.path().join("out");
     std::fs::create_dir_all(&out).unwrap();
-    b.e.send(Cmd::Download { ids: vec![b.id("Ảnh cưới")], dir: out.clone() });
-    b.until("tải xong", |_| out.join("Ảnh cưới/đổi.bin").exists() && out.join("Ảnh cưới/phụ/nhỏ.txt").exists()).await;
+    b.e.send(Cmd::Download { ids: vec![b.id("Café photos")], dir: out.clone() });
+    b.until("downloaded", |_| out.join("Café photos/Überblick.bin").exists() && out.join("Café photos/extra/résumé.txt").exists()).await;
     b.idle().await;
-    assert!(std::fs::read(out.join("Ảnh cưới/đổi.bin")).unwrap() == big);
-    assert_eq!(std::fs::read(out.join("Ảnh cưới/phụ/nhỏ.txt")).unwrap(), b"xin chao");
+    assert!(std::fs::read(out.join("Café photos/Überblick.bin")).unwrap() == big);
+    assert_eq!(std::fs::read(out.join("Café photos/extra/résumé.txt")).unwrap(), b"hello");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -137,18 +137,18 @@ async fn pause_restart_resume_sends_only_missing_parts() {
     let da = t.path().join("a");
     let a = dev(&da, &r);
     a.e.send(Cmd::Upload { paths: vec![p], parent: String::new() });
-    a.until("đang chạy", |_| r.parts_sent.load(Ordering::Relaxed) >= 10).await;
+    a.until("running", |_| r.parts_sent.load(Ordering::Relaxed) >= 10).await;
     a.e.send(Cmd::Pause(None));
-    a.until("dừng", |d| d.e.inner.store.transfers().unwrap().paused == 1).await;
+    a.until("paused", |d| d.e.inner.store.transfers().unwrap().paused == 1).await;
     drop(a);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(r.parts_sent.load(Ordering::Relaxed) < 40);
-    r.fail_next.store(3, Ordering::SeqCst); // rớt mạng vài lần cũng phải tự qua
+    r.fail_next.store(3, Ordering::SeqCst); // must recover from a few network drops on its own
     let a = dev(&da, &r);
     a.e.send(Cmd::Resume(None));
-    a.until("xong", |d| d.root() == ["f.bin"]).await;
+    a.until("finished", |d| d.root() == ["f.bin"]).await;
     let sent = r.parts_sent.load(Ordering::Relaxed);
-    assert!((40..=40 + 8).contains(&sent), "gửi lại quá nhiều phần: {sent}");
+    assert!((40..=40 + 8).contains(&sent), "resent too many parts: {sent}");
     a.e.send(Cmd::Fetch { id: a.id("f.bin"), purpose: Purpose::Open });
     let Event::Ready { path: Ok(p), .. } = a.event(|e| matches!(e, Event::Ready { .. })).await else { panic!() };
     assert!(std::fs::read(p).unwrap() == body);
@@ -158,17 +158,17 @@ async fn pause_restart_resume_sends_only_missing_parts() {
 async fn encryption_hides_everything_and_unlocks_elsewhere() {
     let (t, r) = kit(3);
     let a = dev(&t.path().join("a"), &r);
-    a.e.send(Cmd::SetKey("mật khẩu".into()));
+    a.e.send(Cmd::SetKey("password".into()));
     a.event(|e| matches!(e, Event::KeyReady)).await;
     let body = data(2 * MB, 3);
-    let p = put(t.path(), "bí mật.bin", &body);
+    let p = put(t.path(), "secret plan.bin", &body);
     a.e.send(Cmd::Upload { paths: vec![p], parent: String::new() });
-    a.until("có file", |d| d.root() == ["bí mật.bin"]).await;
-    a.e.send(Cmd::Do(vec![Op::Mkdir { id: new_id(), name: "riêng tư".into(), parent: String::new(), ts: 1 }]));
+    a.until("file present", |d| d.root() == ["secret plan.bin"]).await;
+    a.e.send(Cmd::Do(vec![Op::Mkdir { id: new_id(), name: "private stuff".into(), parent: String::new(), ts: 1 }]));
     a.until("mkdir", |d| d.root().len() == 2).await;
     a.synced().await;
     for (id, text, file) in msgs(&r) {
-        assert!(!text.contains("riêng") && !text.contains("mật") || text.contains("\"key\""), "{text}");
+        assert!(!text.contains("private") && !text.contains("secret") || text.contains("\"key\""), "{text}");
         if file.is_some() {
             let raw = r.read(id, 0).await.unwrap();
             assert!(!body.windows(32).step_by(4096).any(|w| raw.windows(32).any(|x| x == w)));
@@ -178,11 +178,11 @@ async fn encryption_hides_everything_and_unlocks_elsewhere() {
     let b = dev(&t.path().join("b"), &r);
     b.event(|e| matches!(e, Event::NeedKey(false))).await;
     assert!(b.root().is_empty());
-    b.e.send(Cmd::SetKey("sai".into()));
+    b.e.send(Cmd::SetKey("wrong".into()));
     b.event(|e| matches!(e, Event::NeedKey(true))).await;
-    b.e.send(Cmd::SetKey("mật khẩu".into()));
-    b.until("mở khoá", |d| d.root().len() == 2).await;
-    b.e.send(Cmd::Fetch { id: b.id("bí mật.bin"), purpose: Purpose::Open });
+    b.e.send(Cmd::SetKey("password".into()));
+    b.until("unlocked", |d| d.root().len() == 2).await;
+    b.e.send(Cmd::Fetch { id: b.id("secret plan.bin"), purpose: Purpose::Open });
     let Event::Ready { path: Ok(p), .. } = b.event(|e| matches!(e, Event::Ready { .. })).await else { panic!() };
     assert!(std::fs::read(p).unwrap() == body);
 }
@@ -197,7 +197,7 @@ async fn two_devices_converge_even_on_folder_cycles() {
     a.synced().await;
     b.e.send(Cmd::Sync);
     b.until("b", |d| d.root().len() == 2).await;
-    // Hai máy cùng lúc nhét x vào y và y vào x.
+    // Two devices move x into y and y into x at the same time.
     a.e.inner.store.commit(vec![Op::Move { ids: vec!["x".into()], parent: "y".into() }]).unwrap();
     b.e.inner.store.commit(vec![Op::Move { ids: vec!["y".into()], parent: "x".into() }]).unwrap();
     for _ in 0..2 {
@@ -206,39 +206,39 @@ async fn two_devices_converge_even_on_folder_cycles() {
     }
     a.e.send(Cmd::Sync);
     b.e.send(Cmd::Sync);
-    a.until("hội tụ", |a| a.root().len() == 1 && a.root() == b.root()).await;
+    a.until("converged", |a| a.root().len() == 1 && a.root() == b.root()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn trash_purge_dedupe_and_phone_files() {
     let (t, r) = kit(4000);
     let a = dev(&t.path().join("a"), &r);
-    let p = put(t.path(), "a.txt", b"mot");
+    let p = put(t.path(), "a.txt", b"one");
     a.e.send(Cmd::Upload { paths: vec![p.clone()], parent: String::new() });
-    a.until("lên", |d| d.root() == ["a.txt"]).await;
+    a.until("uploaded", |d| d.root() == ["a.txt"]).await;
     a.idle().await;
-    // Đúng nội dung đó: không tạo bản thứ hai. Nội dung khác: đổi tên.
+    // Same content: no second copy. Different content: renamed.
     a.e.send(Cmd::Upload { paths: vec![p.clone()], parent: String::new() });
     tokio::time::sleep(Duration::from_millis(200)).await;
     a.idle().await;
     assert_eq!(a.root(), ["a.txt"]);
-    std::fs::write(&p, b"hai hai").unwrap();
+    std::fs::write(&p, b"two two").unwrap();
     a.e.send(Cmd::Upload { paths: vec![p], parent: String::new() });
-    a.until("bản hai", |d| d.root() == ["a (2).txt", "a.txt"]).await;
+    a.until("second copy", |d| d.root() == ["a (2).txt", "a.txt"]).await;
 
-    r.inject("từ điện thoại.jpg", b"jpg");
+    r.inject("from phone.jpg", b"jpg");
     a.e.send(Cmd::Sync);
-    a.until("điện thoại", |d| d.root().len() == 3).await;
+    a.until("phone file", |d| d.root().len() == 3).await;
 
     let id = a.id("a.txt");
     a.e.send(Cmd::Do(vec![Op::Trash { ids: vec![id.clone()], ts: 5 }]));
-    a.until("vào rác", |d| d.ls(View::Trash).len() == 1 && d.root().len() == 2).await;
+    a.until("trashed", |d| d.ls(View::Trash).len() == 1 && d.root().len() == 2).await;
     a.e.send(Cmd::Do(vec![Op::Trash { ids: vec![id.clone()], ts: 0 }]));
-    a.until("khôi phục", |d| d.root().len() == 3).await;
+    a.until("restored", |d| d.root().len() == 3).await;
     a.e.send(Cmd::Do(vec![Op::Trash { ids: vec![id], ts: 5 }]));
     a.e.send(Cmd::EmptyTrash);
-    a.until("xoá hẳn", |d| d.ls(View::Trash).is_empty() || { d.e.send(Cmd::EmptyTrash); false }).await;
-    a.until("message đã xoá", |_| msgs(&r).iter().filter(|m| m.2.is_some()).count() == 2).await;
+    a.until("purged", |d| d.ls(View::Trash).is_empty() || { d.e.send(Cmd::EmptyTrash); false }).await;
+    a.until("messages deleted", |_| msgs(&r).iter().filter(|m| m.2.is_some()).count() == 2).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -251,32 +251,32 @@ async fn snapshot_bounds_rebuild() {
     a.synced().await;
     a.until("snapshot", |_| msgs(&r).iter().any(|m| m.1.starts_with("nx1s "))).await;
     let snap = msgs(&r).into_iter().find(|m| m.1.starts_with("nx1s ")).unwrap().0;
-    // Xoá hết nhật ký trước snapshot: vẫn dựng lại được là chứng tỏ snapshot được dùng.
+    // Delete the whole journal before the snapshot: if the rebuild still works, the snapshot was used.
     r.delete(&(1..snap).collect::<Vec<_>>()).await.unwrap();
     let b = dev(&t.path().join("b"), &r);
-    b.until("dựng lại", |d| d.root().len() == 510).await;
+    b.until("rebuilt", |d| d.root().len() == 510).await;
     assert_eq!(a.root()[..3], ["d0", "d1", "d2"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn backup_uploads_changes_once() {
     let (t, r) = kit(4000);
-    let src = t.path().join("Tài liệu");
+    let src = t.path().join("Documents");
     let p = put(&src, "sub/a.txt", b"v1");
     let old = std::time::SystemTime::now() - Duration::from_secs(100);
     std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
     let a = dev(&t.path().join("a"), &r);
     a.e.send(Cmd::BackupAdd(src));
-    a.until("sao lưu", |d| d.ls(View::Search("a.txt".into())).len() == 1).await;
+    a.until("backed up", |d| d.ls(View::Search("a.txt".into())).len() == 1).await;
     a.idle().await;
     let n = r.parts_sent.load(Ordering::Relaxed);
     a.e.send(Cmd::BackupNow);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(r.parts_sent.load(Ordering::Relaxed), n);
-    std::fs::write(&p, b"v2 moi").unwrap();
+    std::fs::write(&p, b"v2 new").unwrap();
     std::fs::File::options().write(true).open(&p).unwrap().set_modified(old + Duration::from_secs(9)).unwrap();
     a.e.send(Cmd::BackupNow);
-    a.until("bản cũ vào rác", |d| d.ls(View::Trash).len() == 1 && d.ls(View::Search("a.txt".into())).len() == 1).await;
+    a.until("old copy trashed", |d| d.ls(View::Trash).len() == 1 && d.ls(View::Search("a.txt".into())).len() == 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -284,11 +284,11 @@ async fn stream_serves_ranges_only_with_token() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (t, r) = kit(3);
     let body = data(3 * MB, 7);
-    let p = put(t.path(), "phim.mp4", &body);
+    let p = put(t.path(), "movie.mp4", &body);
     let a = dev(&t.path().join("a"), &r);
     a.e.send(Cmd::Upload { paths: vec![p], parent: String::new() });
-    a.until("lên", |d| d.root().len() == 1).await;
-    a.e.send(Cmd::Stream(a.id("phim.mp4")));
+    a.until("uploaded", |d| d.root().len() == 1).await;
+    a.e.send(Cmd::Stream(a.id("movie.mp4")));
     let Event::StreamUrl(u) = a.event(|e| matches!(e, Event::StreamUrl(_))).await else { panic!() };
     let rest = u.strip_prefix("http://").unwrap().to_string();
     let (host, path) = rest.split_once('/').unwrap();
@@ -302,14 +302,15 @@ async fn stream_serves_ranges_only_with_token() {
     let v = get(path, host, host).await;
     assert!(v.starts_with(b"HTTP/1.1 206"));
     assert!(v.ends_with(&body[1_000_000..=2_000_000]));
-    assert!(get("sai/x/video.mp4", host, host).await.starts_with(b"HTTP/1.1 404"));
+    assert!(get("wrong/x/video.mp4", host, host).await.starts_with(b"HTTP/1.1 404"));
     assert!(get(path, "evil.example", host).await.starts_with(b"HTTP/1.1 404"));
 }
 
 #[test]
 fn names() {
-    assert_eq!(fold("Hà Nội Đẹp"), "ha noi dep");
-    assert!(natural_cmp("ảnh 2", "ảnh 10").is_lt());
+    assert_eq!(fold("Café Überblick"), "cafe uberblick");
+    assert_eq!(fold("\u{110}"), "d"); // D with stroke has no Unicode decomposition
+    assert!(natural_cmp("photo 2", "photo 10").is_lt());
     for (a, b) in [("../../x", ".._.._x"), ("con.txt", "_con.txt"), ("a. ", "a"), ("..", "_"), ("ok.jpg", "ok.jpg")] {
         assert_eq!(safe_name(a), b);
     }

@@ -1,4 +1,4 @@
-//! Kênh giả lập trên ổ đĩa: dùng cho chế độ demo và kiểm thử, không cần tài khoản.
+//! Simulated channel on disk, used by demo mode and tests. No account needed.
 use crate::model::now;
 use crate::remote::*;
 use async_trait::async_trait;
@@ -25,9 +25,9 @@ pub struct LocalRemote {
     dir: PathBuf,
     s: Mutex<Inner>,
     max_parts: u32,
-    /// Độ trễ mỗi phần, để nhìn thấy tiến độ trong demo.
+    /// Delay per part, so progress is visible in the demo.
     pub delay_ms: AtomicU64,
-    /// Số lần gọi tiếp theo sẽ lỗi mạng (kiểm thử).
+    /// Number of upcoming calls that fail with a network error (tests).
     pub fail_next: AtomicU32,
     pub parts_sent: AtomicU32,
 }
@@ -60,7 +60,7 @@ impl LocalRemote {
         let _ = std::fs::write(self.dir.join("messages.json"), serde_json::to_vec(&s.msgs).unwrap_or_default());
         id
     }
-    /// Giả lập người dùng gửi file thẳng vào kênh từ điện thoại.
+    /// Simulates the user posting a file straight to the channel from a phone.
     pub fn inject(&self, name: &str, data: &[u8]) -> i32 {
         let mut s = self.s.lock();
         let id = self.push(&mut s, Msg { date: now(), text: String::new(), file: Some((name.into(), data.len() as u64)) });
@@ -73,7 +73,7 @@ impl LocalRemote {
             tokio::time::sleep(std::time::Duration::from_millis(d)).await;
         }
         let fail = self.fail_next.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok();
-        if fail { Err(RemoteErr::Net("giả lập".into())) } else { Ok(()) }
+        if fail { Err(RemoteErr::Net("simulated".into())) } else { Ok(()) }
     }
 }
 
@@ -96,7 +96,7 @@ impl Remote for LocalRemote {
     }
     async fn send_text(&self, text: &str, rid: i64) -> RResult<()> {
         self.lag().await?;
-        assert!(text.encode_utf16().count() <= 4096, "message quá dài");
+        assert!(text.encode_utf16().count() <= 4096, "message too long");
         let mut s = self.s.lock();
         if !s.seen.insert(rid) {
             return Err(RemoteErr::Duplicate);
@@ -112,7 +112,7 @@ impl Remote for LocalRemote {
     }
     async fn send_file(&self, up: &Uploaded, caption: &str, thumb: Option<Vec<u8>>, rid: i64) -> RResult<i32> {
         self.lag().await?;
-        assert!(caption.encode_utf16().count() <= 1024, "caption quá dài");
+        assert!(caption.encode_utf16().count() <= 1024, "caption too long");
         let mut s = self.s.lock();
         if s.parts.get(&up.file_id).map_or(0, |p| p.len()) != up.parts as usize {
             return Err(RemoteErr::PartsExpired);

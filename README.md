@@ -13,20 +13,20 @@
   <a href="https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe"><strong>⬇ Download NexDrive for Windows</strong></a>
   · <a href="#get-started-in-a-minute">Get started</a>
   · <a href="#faq">FAQ</a>
-  · <a href="docs/README.vi.md">Tiếng Việt</a>
 </p>
 
 ![Photos in NexDrive, grouped by month](docs/screenshots/photos.png)
 
 ## Get started in a minute
 
-1. [Download `NexDrive-Setup.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe), pick **English** and click **Next** until it finishes. No administrator rights needed.
-2. NexDrive opens in Vietnamese the first time. Click **English** in the bottom-right corner of the sign-in screen.
-3. On your phone, open **Telegram › Settings › Devices › Link Desktop Device** and scan the QR code. That's it.
+1. [Download `NexDrive-Setup.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe), choose your language and click **Next** until it finishes. No administrator rights needed.
+2. On your phone, open **Telegram › Settings › Devices › Link Desktop Device** and scan the QR code. That's it.
 
 There is no new account to create and **no `api_id` or `api_hash` to enter**. If you can't scan the code, sign in with your phone number instead. Accounts with two-step verification are also asked for their Telegram password.
 
-Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.exe) and run it. It is a single file.
+NexDrive opens in the language you chose in the installer. You can switch between English and Vietnamese on the sign-in screen or in Settings.
+
+Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.exe) and run it. It is a single file, and it follows your Windows display language.
 
 > [!NOTE]
 > The files are not code-signed yet, so Windows SmartScreen may warn you. If you downloaded them from this page, choose **More info › Run anyway**. SHA-256 checksums are in `SHA256SUMS.txt` on the [Releases](https://github.com/tuancris/nex-drive/releases/latest) page.
@@ -49,7 +49,7 @@ Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tua
 | 🔄 **Folder backup** | Choose folders on your PC and new files are uploaded while the app is open |
 | 🔐 **End-to-end encryption** | Optional, covers names and contents of new files (Argon2id, XChaCha20-Poly1305) |
 | 📱 **Send from your phone** | Post a file to the NexDrive channel in Telegram and it shows up on your PC |
-| 🔎 **Accent-insensitive search** | Type `da lat` to find `Đà Lạt` |
+| 🔎 **Accent-insensitive search** | Type `cafe` to find `Café` |
 | 🌗 **Appearance** | Light, dark or match Windows; English and Vietnamese |
 
 <table>
@@ -70,7 +70,7 @@ flowchart LR
 
 NexDrive creates one private channel in your account and keeps everything there: your files, plus a journal that records the folder tree. The data on your PC is only a fast local copy. **Do not delete this channel.** Deleting it deletes your library.
 
-The [architecture document](docs/ARCHITECTURE.md) has the details (in Vietnamese).
+The [architecture document](docs/ARCHITECTURE.md) has the details.
 
 ## FAQ
 
@@ -102,7 +102,7 @@ Not yet. macOS is planned.
 
 ## Status
 
-This is the first early release. Start with files you can afford to lose, and [open an issue](https://github.com/tuancris/nex-drive/issues) if something breaks.
+NexDrive is an early release. Start with files you can afford to lose, and [open an issue](https://github.com/tuancris/nex-drive/issues) if something breaks.
 
 Not available yet: code signing, automatic updates, running in the system tray, multiple accounts, screen reader support.
 

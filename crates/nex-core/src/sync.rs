@@ -1,4 +1,4 @@
-//! Đọc và ghi nhật ký trên kênh. Thứ tự message ID là thứ tự chung cho mọi máy.
+//! Reads and writes the journal on the channel. Message ID order is the shared order for every device.
 use crate::crypto;
 use crate::engine::{Event, Inner};
 use crate::model::*;
@@ -13,7 +13,7 @@ const J: &str = "nx1j ";
 const F: &str = "nx1f ";
 const S: &str = "nx1s ";
 const E: &str = "nx1e ";
-/// Ghi snapshot sau từng này message mới, để máy mới không phải đọc lại từ đầu.
+/// Write a snapshot after this many new messages, so a new device does not have to read from the beginning.
 const SNAP_EVERY: i64 = 500;
 
 enum Parsed {
@@ -27,7 +27,7 @@ pub(crate) fn need_key() -> &'static str {
 }
 
 impl Inner {
-    /// Khi kho đã bật mã hoá mà máy này thiếu khoá thì báo lỗi, tuyệt đối không gửi dạng rõ.
+    /// If the vault is encrypted and this PC has no key, return an error and never send plaintext.
     pub(crate) fn wrap(&self, text: String, encrypt: bool) -> Result<String> {
         match &*self.key.lock() {
             Some(k) if encrypt => Ok(format!("{E}{}", B64.encode(crypto::seal(k, text.as_bytes())))),
@@ -43,7 +43,7 @@ impl Inner {
             if s.encode_utf16().count() <= 1000 {
                 return Ok(s);
             }
-            // Tên đầy đủ vẫn nằm trong nhật ký; caption chỉ là bản dự phòng.
+            // The full name is always in the journal; the caption is only a fallback.
             let keep = m.name.chars().count() * 3 / 4;
             let e = ext(&m.name);
             m.name = m.name.chars().take(keep.saturating_sub(e.len() + 1)).collect::<String>() + "." + &e;
@@ -69,7 +69,7 @@ impl Inner {
         if let Some(f) = text.strip_prefix(F).and_then(|b| serde_json::from_str::<FileMeta>(b).ok()) {
             return if crate::engine::safe_id(&f.id) { Parsed::Entry(Entry::File(f, *size)) } else { Parsed::Skip };
         }
-        // File gửi thẳng vào kênh từ app Telegram: ID suy ra từ message nên máy nào cũng giống nhau.
+        // Files posted straight to the channel from a Telegram app: the ID is derived from the message, so it is the same on every device.
         let meta = FileMeta {
             id: format!("tg{}", m.id),
             name: name.clone(),
@@ -85,7 +85,7 @@ impl Inner {
         Parsed::Entry(Entry::File(meta, *size))
     }
 
-    /// Gửi hết thao tác đang chờ.
+    /// Sends all pending operations.
     pub(crate) async fn push(&self) -> Result<()> {
         while let Some((seq, j, rid, ops)) = self.store.outbox_next()? {
             let secret = !ops.iter().any(|o| matches!(o, Op::Key(_)));
@@ -98,7 +98,7 @@ impl Inner {
         Ok(())
     }
 
-    /// Kéo message mới. Trả về `true` nếu phải dựng lại từ đầu.
+    /// Pulls new messages. Returns `true` if a full rebuild is needed.
     async fn pull(self: &Arc<Self>) -> Result<bool> {
         let start = self.store.cursor()?;
         let mut msgs: Vec<RemoteMsg> = vec![];
@@ -118,7 +118,7 @@ impl Inner {
                             self.emit(Event::NeedKey(false));
                             return Ok(false);
                         }
-                        // Snapshot hỏng thì đọc nhật ký cũ hơn, không bỏ cuộc.
+                        // If a snapshot is corrupt, read the older journal instead of giving up.
                         Err(_) => {}
                     }
                 }
@@ -136,7 +136,7 @@ impl Inner {
         let mut entries = vec![];
         let mut locked = false;
         for m in &msgs {
-            // Khoá nằm trong nhật ký ngay trước dữ liệu mã hoá đầu tiên.
+            // The key is in the journal right before the first encrypted data.
             match self.parse(m) {
                 Parsed::Entry(e) => entries.push((m.id, e)),
                 Parsed::Skip => {}
@@ -187,7 +187,7 @@ impl Inner {
             data.extend(b);
         }
         if s.key.is_some() {
-            let k = self.key.lock().ok_or_else(|| anyhow!("khoá"))?;
+            let k = self.key.lock().ok_or_else(|| anyhow!("missing key"))?;
             data = crypto::open(&k, &data).ok_or_else(|| anyhow!("snapshot"))?;
         }
         let snap: Snapshot = serde_json::from_slice(&data)?;
@@ -197,7 +197,7 @@ impl Inner {
     }
 
     pub(crate) async fn snapshot(&self) -> Result<()> {
-        // Chỉ chụp khi trạng thái trên máy đúng bằng nhật ký tới con trỏ.
+        // Only take a snapshot when the local state matches the journal exactly up to the cursor.
         if self.store.outbox_len()? > 0 || self.store.cursor()? == 0 {
             return Ok(());
         }
@@ -251,7 +251,7 @@ impl Inner {
             if again {
                 self.rebuild().await?;
             }
-            // Chỉ xoá message sau khi thao tác xoá đã nằm trong nhật ký.
+            // Only delete messages once the delete operation is in the journal.
             if self.store.outbox_len()? == 0 {
                 self.sweep().await?;
             }

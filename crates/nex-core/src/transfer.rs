@@ -1,4 +1,4 @@
-//! Hàng đợi tải lên/tải xuống: song song trong từng file, nối tiếp được, kiểm tra toàn vẹn.
+//! Upload/download queue: parallel within each file, resumable, integrity-checked.
 use crate::engine::{Inner, Live, free_path, mtime};
 use crate::lang::t;
 use crate::model::*;
@@ -89,7 +89,7 @@ impl Inner {
                     }
                 });
                 self.running.lock().insert(id, h);
-                // Lệnh tạm dừng có thể đã đến giữa lúc lấy việc và lúc đăng ký.
+                // A pause command may have arrived between taking the job and registering it.
                 self.transfers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             tokio::select! {
@@ -118,7 +118,7 @@ impl Inner {
             bail!("{}", t("File rỗng, Telegram không nhận", "Empty file: Telegram does not accept it"));
         }
         let encrypt = self.store.key_info()?.is_some();
-        // Nội dung đổi thì phải đổi ID, vì khoá mã hoá sinh từ ID.
+        // New content needs a new ID, because the encryption key is derived from the ID.
         if row.node.is_empty() || row.size != size || row.mtime != mt || row.hash.is_empty() || row.enc != encrypt {
             self.store.clear_tparts(row.id)?;
             row.hash = hash_file(path.clone()).await?;
@@ -137,12 +137,12 @@ impl Inner {
         {
             self.store.set_tdone(row.id, size)?;
             self.mark_backup(&row)?;
-            return Ok(()); // đã có đúng file này ở đúng chỗ
+            return Ok(()); // this exact file is already in the right place
         }
         if old.is_some() && !row.replace {
             row.name = self.store.free_name(&row.parent, &row.name)?;
         }
-        // Thư mục cha phải có trong nhật ký trước file, để máy khác luôn thấy cha trước con.
+        // The parent folder must be in the journal before the file, so other devices always see the parent first.
         self.push().await?;
 
         let cipher = self.cipher(&row.node, row.enc)?.map(Arc::new);
@@ -228,7 +228,7 @@ impl Inner {
                         self.store.save_tpart(row.id, v, &fresh())?;
                         continue;
                     }
-                    // Đã gửi thành công trước khi rớt mạng: lần đồng bộ tới sẽ thấy message đó.
+                    // Sent successfully before the connection dropped: the next sync will see that message.
                     Err(RemoteErr::Duplicate) => st.msg = -1,
                     Err(e) => return Err(e.into()),
                 }
@@ -303,7 +303,7 @@ impl Inner {
         Ok(())
     }
 
-    /// Tải trọn một file tới `dest` mà không qua hàng đợi (xem trước, mở nhanh).
+    /// Downloads a whole file to `dest` without going through the queue (preview, quick open).
     pub(crate) async fn fetch_to(self: &Arc<Self>, node: &str, dest: &Path, progress: impl Fn(u64)) -> Result<()> {
         let tmp = part_path(dest);
         self.fetch_parts(node, &tmp, None, progress, |_, _| Ok(())).await?;
@@ -364,7 +364,7 @@ impl Inner {
         Ok(())
     }
 
-    /// Một phần đã giải mã, đánh số liên tục qua mọi tập của file.
+    /// One decrypted part, numbered continuously across all volumes of the file.
     pub(crate) async fn read_chunk(&self, f: &FileInfo, idx: u64) -> Result<Vec<u8>> {
         let mut i = idx;
         for v in &f.vols {

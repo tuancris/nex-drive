@@ -1,6 +1,6 @@
-# Đẩy tag v* thì đăng bộ cài và bản chạy thẳng lên trang Releases.
-# Exe được build trên máy phát hành bằng tools/release.ps1 (khoá API không nằm trong repo),
-# rồi đẩy lên nhánh `download`.
+# Pushing a v* tag publishes the installer and the portable exe on the Releases page.
+# The files are built on the release machine with tools/release.ps1 (the API key is not in the repo),
+# then pushed to the `download` branch.
 name: Release
 on:
   push:
@@ -15,7 +15,11 @@ jobs:
         with:
           ref: download
       - run: sha256sum -c SHA256SUMS.txt
-      - run: gh release create "$TAG" NexDrive-Setup.exe NexDrive.exe SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "NexDrive $TAG" --notes-file NOTES.md
+      - run: gh release create "$TAG" NexDrive-Setup.exe NexDrive.exe SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "NexDrive $TAG" --notes-file "notes/$TAG.md"
         env:
           TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+      # Notes live in the `download` branch; keep every published release in step with them.
+      - run: for f in notes/*.md; do gh release edit "$(basename "$f" .md)" --repo "$GITHUB_REPOSITORY" --notes-file "$f"; done
+        env:
           GH_TOKEN: ${{ github.token }}

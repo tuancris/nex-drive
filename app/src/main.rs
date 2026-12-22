@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! NexDrive cho Windows. `nexdrive --demo` chạy với kênh giả lập trên ổ đĩa.
+//! NexDrive for Windows. `nexdrive --demo` runs on a simulated channel stored on disk.
 mod account;
 mod edit;
 mod gfx;
@@ -24,7 +24,7 @@ fn main() {
         .thread_stack_size(1 << 20)
         .enable_all()
         .build()
-        .expect("không tạo được runtime");
+        .expect("could not create the runtime");
     if let Err(e) = win::run(rt.handle().clone(), demo, files) {
         eprintln!("{e}");
     }

@@ -1,4 +1,4 @@
-//! Lớp mỏng trên Direct2D/DirectWrite. Mọi toạ độ là DIP.
+//! Thin layer over Direct2D/DirectWrite. All coordinates are in DIPs.
 use std::collections::HashMap;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -40,7 +40,7 @@ impl R {
     }
 }
 
-/// 0xRRGGBB kèm độ mờ.
+/// 0xRRGGBB plus opacity.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct C(pub u32, pub f32);
 impl C {
@@ -81,7 +81,7 @@ struct Key {
 pub struct Pixels {
     pub w: u32,
     pub h: u32,
-    /// BGRA nhân sẵn alpha.
+    /// BGRA with premultiplied alpha.
     pub data: Vec<u8>,
 }
 
@@ -95,7 +95,7 @@ pub struct Gfx {
     text_font: HSTRING,
     icon_font: HSTRING,
     pub dpi: f32,
-    /// Tăng mỗi lần thiết bị bị tạo lại; bitmap cũ không dùng được nữa.
+    /// Incremented each time the device is recreated; older bitmaps are no longer usable.
     pub epoch: u32,
 }
 
@@ -183,7 +183,7 @@ impl Gfx {
         }
         Ok(())
     }
-    /// `false` nếu mất thiết bị và cần vẽ lại.
+    /// `false` if the device was lost and the frame must be redrawn.
     pub fn end(&mut self) -> bool {
         if self.layouts.len() > 3000 {
             self.layouts.clear();
@@ -195,10 +195,10 @@ impl Gfx {
         true
     }
     fn t(&self) -> &ID2D1HwndRenderTarget {
-        &self.rt.as_ref().expect("gọi begin trước").0
+        &self.rt.as_ref().expect("call begin first").0
     }
     fn br(&self, c: C) -> &ID2D1SolidColorBrush {
-        let b = &self.rt.as_ref().expect("gọi begin trước").1;
+        let b = &self.rt.as_ref().expect("call begin first").1;
         unsafe { b.SetColor(&c.d2d()) }
         b
     }
@@ -295,7 +295,7 @@ impl Gfx {
         }
     }
 
-    /// Một dòng, canh giữa theo chiều dọc, thừa thì cắt bằng dấu ba chấm.
+    /// One line, vertically centered, truncated with an ellipsis.
     pub fn text(&mut self, s: &str, q: R, size: f32, wt: Wt, al: Al, c: C) {
         if let Some(l) = self.layout(s, size, wt, q.w, q.h, al, false) {
             unsafe {
@@ -303,7 +303,7 @@ impl Gfx {
             }
         }
     }
-    /// Nhiều dòng, canh từ trên xuống. Trả về chiều cao thật.
+    /// Multiple lines, aligned to the top. Returns the actual height.
     pub fn para(&mut self, s: &str, q: R, size: f32, wt: Wt, al: Al, c: C) -> f32 {
         let Some(l) = self.layout(s, size, wt, q.w, q.h, al, true) else { return 0.0 };
         unsafe {
@@ -341,7 +341,7 @@ impl Gfx {
     pub fn image(&self, b: &ID2D1Bitmap, q: R, alpha: f32) {
         unsafe { self.t().DrawBitmap(b, Some(&q.d2d()), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
     }
-    /// Ảnh phủ kín khung bo góc, cắt phần thừa.
+    /// Image that fills a rounded frame, cropping the excess.
     pub fn cover(&self, b: &ID2D1Bitmap, q: R, rad: f32) {
         unsafe {
             let s = b.GetSize();

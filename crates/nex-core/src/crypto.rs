@@ -1,4 +1,4 @@
-//! Mã hoá đầu cuối tuỳ chọn. Khoá chính sinh từ mật khẩu bằng Argon2id và không rời khỏi máy.
+//! Optional end-to-end encryption. The master key is derived from the password with Argon2id and never leaves the PC.
 use crate::model::{KeyInfo, random};
 use anyhow::{Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -22,7 +22,7 @@ pub fn create(pass: &str) -> Result<(Master, KeyInfo)> {
     Ok((m, KeyInfo { salt: B64.encode(salt), check: B64.encode(seal(&m, CHECK)) }))
 }
 
-/// `None` khi sai mật khẩu.
+/// `None` when the password is wrong.
 pub fn unlock(pass: &str, info: &KeyInfo) -> Result<Option<Master>> {
     let m = derive(pass, &B64.decode(&info.salt)?)?;
     Ok(matches(&m, info).then_some(m))
@@ -31,12 +31,12 @@ pub fn matches(m: &Master, info: &KeyInfo) -> bool {
     B64.decode(&info.check).ok().and_then(|c| open(m, &c)).is_some_and(|p| p == CHECK)
 }
 
-/// Dữ liệu nhỏ (caption, nhật ký, snapshot): nonce ngẫu nhiên đặt ở đầu.
+/// Small data (captions, journal, snapshots): a random nonce is stored at the front.
 pub fn seal(m: &Master, data: &[u8]) -> Vec<u8> {
     let n = random::<24>();
     let mut out = n.to_vec();
     let c = XChaCha20Poly1305::new(Key::from_slice(m));
-    out.extend(c.encrypt(XNonce::from_slice(&n), data).expect("mã hoá bộ nhớ không thể lỗi"));
+    out.extend(c.encrypt(XNonce::from_slice(&n), data).expect("in-memory encryption cannot fail"));
     out
 }
 pub fn open(m: &Master, data: &[u8]) -> Option<Vec<u8>> {
@@ -44,8 +44,8 @@ pub fn open(m: &Master, data: &[u8]) -> Option<Vec<u8>> {
     XChaCha20Poly1305::new(Key::from_slice(m)).decrypt(XNonce::from_slice(n), ct).ok()
 }
 
-/// Mỗi file một khoá riêng, nên số thứ tự phần dùng làm nonce là đủ và không lặp.
-/// Điều kiện: một ID file chỉ được dùng cho đúng một nội dung.
+/// Every file has its own key, so the part index is a sufficient nonce and never repeats.
+/// Requirement: a file ID must only ever be used for one content.
 pub struct FileCipher(XChaCha20Poly1305);
 impl FileCipher {
     pub fn new(m: &Master, file: &str) -> Self {
@@ -59,7 +59,7 @@ impl FileCipher {
         n
     }
     pub fn seal(&self, i: u64, data: &[u8]) -> Vec<u8> {
-        self.0.encrypt(XNonce::from_slice(&Self::nonce(i)), data).expect("mã hoá bộ nhớ không thể lỗi")
+        self.0.encrypt(XNonce::from_slice(&Self::nonce(i)), data).expect("in-memory encryption cannot fail")
     }
     pub fn open(&self, i: u64, data: &[u8]) -> Option<Vec<u8>> {
         self.0.decrypt(XNonce::from_slice(&Self::nonce(i)), data).ok()

@@ -1,4 +1,4 @@
-//! Trạng thái và màn hình chính. Giao diện vẽ lại từ đầu mỗi khung; vùng bấm được ghi lúc vẽ.
+//! State and main screen. The UI is redrawn from scratch every frame; hit areas are recorded while drawing.
 use crate::account::{self, Config, Msg, Post};
 use crate::edit::Edit;
 use crate::gfx::*;
@@ -193,7 +193,7 @@ struct Row {
 #[derive(Clone, PartialEq)]
 enum Drag {
     None,
-    /// Đã nhấn, chưa rõ là bấm hay kéo.
+    /// Pressed, not yet known whether it is a click or a drag.
     Press { act: Act, was_sel: bool },
     Items,
     Band { x: f32, y: f32 },
@@ -284,7 +284,7 @@ impl Ui {
     pub fn new(hwnd: HWND, dpi: f32, rt: Handle, demo: bool, start_files: Vec<PathBuf>) -> windows::core::Result<Self> {
         let mut cfg = Config::load();
         cfg.wipe();
-        nex_core::lang::set_english(cfg.english);
+        nex_core::lang::set_english(cfg.english.unwrap_or_else(win::default_english));
         let mut search = Edit::new("");
         search.icon = Some('\u{E721}');
         let mut ui = Ui {
@@ -405,7 +405,7 @@ impl Ui {
         }
     }
 
-    // ---- sự kiện từ lõi ----
+    // ---- events from the core ----
 
     pub fn pump(&mut self) {
         for m in self.post.take() {
@@ -517,7 +517,7 @@ impl Ui {
             }
             Event::Folders(f) => {
                 if let Some(Modal::Move { ids, rows, .. }) = &mut self.modal {
-                    // Không cho chuyển thư mục vào chính nó hay con của nó.
+                    // A folder cannot be moved into itself or one of its descendants.
                     let ids: HashSet<&Id> = ids.iter().collect();
                     let mut kids: HashMap<&str, Vec<&Item>> = HashMap::new();
                     let known: HashSet<&str> = f.iter().map(|i| i.id.as_str()).collect();
@@ -650,7 +650,7 @@ impl Ui {
             self.go(View::Search(q));
         }
     }
-    /// Thư mục đang xem, hoặc gốc nếu đang ở chế độ xem khác.
+    /// The folder being viewed, or the root when another view is active.
     pub fn here(&self) -> Id {
         if let View::Folder(f) = &self.view { f.clone() } else { String::new() }
     }
@@ -662,7 +662,7 @@ impl Ui {
         self.items.iter().filter(|i| self.sel.contains(&i.id)).map(|i| i.id.clone()).collect()
     }
 
-    // ---- hành động ----
+    // ---- actions ----
 
     pub fn act(&mut self, a: Act) {
         if !matches!(a, Act::Focus(_) | Act::Nothing) && self.menu.is_some() {
@@ -889,7 +889,7 @@ impl Ui {
                 self.retheme();
             }
             Act::Lang(en) => {
-                self.cfg.english = en;
+                self.cfg.english = Some(en);
                 self.cfg.save();
                 nex_core::lang::set_english(en);
                 self.rows_key.0 = 0;
@@ -1132,12 +1132,12 @@ impl Ui {
         self.menu = Some(Menu { x: self.m.0, y: self.m.1, items: v });
     }
 
-    // ---- chuột và bàn phím ----
+    // ---- mouse and keyboard ----
 
     fn hit(&self) -> Option<&Act> {
         self.hits.iter().rev().find(|h| h.q.has(self.m.0, self.m.1)).map(|h| &h.act)
     }
-    /// Vùng trống của thanh tiêu đề, để Windows kéo cửa sổ.
+    /// Empty area of the title bar, so Windows can drag the window.
     pub fn is_caption(&self, x: f32, y: f32) -> bool {
         y < TB && self.viewer.is_none() && self.modal.is_none() && self.menu.is_none() && !self.hits.iter().any(|h| h.q.has(x, y))
     }
@@ -1159,7 +1159,7 @@ impl Ui {
             _ => return None,
         })
     }
-    /// Thư mục nhận file kéo từ Explorer.
+    /// The folder that receives files dragged from Explorer.
     pub fn drop_folder(&self) -> Id {
         match self.hit() {
             Some(Act::Item(i)) if self.items.get(*i).is_some_and(|x| x.is_folder()) => self.items[*i].id.clone(),
@@ -1361,7 +1361,7 @@ impl Ui {
         self.scroll_to = self.scroll_to.clamp(0.0, max);
     }
 
-    /// Ô nhập đang có con trỏ.
+    /// The text field that has the caret.
     pub fn field(&mut self) -> Option<(&mut Edit, &mut Gfx)> {
         Some((
             match self.focus {
@@ -1536,7 +1536,7 @@ impl Ui {
             _ => {}
         }
     }
-    /// Mục nằm ngay trên/dưới trong lưới.
+    /// The item directly above or below in the grid.
     fn vertical(&self, i: usize, down: bool) -> usize {
         let rows: Vec<(usize, usize)> = self
             .rows
@@ -1548,7 +1548,7 @@ impl Ui {
         rows.get(q).map_or(i, |(a, b)| (a + i - rows[p].0).min(b - 1))
     }
 
-    // ---- vẽ ----
+    // ---- drawing ----
 
     pub fn hot(&self, q: R) -> bool {
         let top = if self.menu.is_some() {
@@ -1591,7 +1591,7 @@ impl Ui {
         self.g.icon(i, q, 15.0, c);
         self.on(q, act);
     }
-    /// `main`: nút chính nền màu; `danger`: nút xoá.
+    /// `main`: primary button with a filled background; `danger`: delete button.
     pub fn button(&mut self, q: R, icon: Option<char>, s: &str, main: bool, danger: bool, act: Act) {
         let hot = self.hot(q);
         let th = self.th;
@@ -1686,7 +1686,7 @@ impl Ui {
         }
     }
 
-    /// Có cần vẽ lại theo nhịp không (con trỏ nháy, gợi ý, thông báo).
+    /// Whether periodic redraws are needed (blinking caret, tooltip, notification).
     pub fn wants_tick(&self) -> bool {
         self.focus != Field::None || !self.toasts.is_empty() || self.tip.is_some() || matches!(self.drag, Drag::Band { .. })
     }
@@ -1711,7 +1711,7 @@ impl Ui {
     fn content(&self) -> R {
         r(SW, TB + BAR, self.w - SW, self.h - TB - BAR)
     }
-    /// (cần thanh cuộn, chiều cao tay nắm, vị trí tay nắm)
+    /// (needs a scrollbar, thumb height, thumb position)
     fn bar(&self) -> (bool, f32, f32) {
         let c = self.content();
         if self.height <= c.h {
@@ -1805,10 +1805,11 @@ impl Ui {
         }
         self.pop_clip();
 
-        // Dung lượng đang dùng, chia màu theo loại file.
+        // Storage in use, colored by file type.
         let y = self.h - foot;
         self.g.line(14.0, y, SW - 14.0, y, th.line.a(0.7), 1.0);
-        let s = format!("{} · {} file", human(self.stats.bytes), self.stats.files);
+        let unit = t("file", if self.stats.files == 1 { "file" } else { "files" });
+        let s = format!("{} · {} {unit}", human(self.stats.bytes), self.stats.files);
         self.g.text(&s, r(18.0, y + 10.0, SW - 36.0, 20.0), 12.5, Wt::Normal, Al::L, th.sub);
         let bar = r(18.0, y + 36.0, SW - 36.0, 6.0);
         self.g.round(bar, 3.0, th.line);
@@ -1853,7 +1854,7 @@ impl Ui {
         if !self.search.text.is_empty() {
             self.icon_btn(r(q.right() - 32.0, q.y + 4.0, 26.0, 26.0), '\u{E8BB}', t("Xoá tìm kiếm", "Clear search"), Act::ClearSearch, th.sub);
         }
-        // Trạng thái đồng bộ và nút hàng truyền file.
+        // Sync status and transfer queue button.
         let mut x = self.w - 138.0 - 44.0;
         let (busy, err) = self.sync.clone();
         let (i, col, tip) = match (&err, busy) {
@@ -1876,7 +1877,7 @@ impl Ui {
             }
         }
 
-        // Đường dẫn.
+        // Breadcrumbs.
         let y = TB;
         let mut x = SW + 16.0;
         let end = self.w - 150.0;
@@ -1895,7 +1896,7 @@ impl Ui {
         };
         let mut parts = vec![(String::new(), title)];
         parts.extend(self.crumbs.clone());
-        // Đường dẫn quá dài thì bỏ các mục giữa.
+        // When the path is too long, drop the middle items.
         if parts.len() > 4 {
             let n = parts.len();
             parts.splice(1..n - 2, [(parts[n - 3].0.clone(), "…".to_string())]);
@@ -1976,7 +1977,7 @@ impl Ui {
                 y += LINE;
             }
         } else {
-            // Trong lưới, thư mục là thẻ nhỏ ở trên; danh sách trộn thì từng đoạn liền nhau.
+            // In the grid, folders are small cards at the top; mixed lists are drawn as contiguous runs.
             let mut a = 0;
             while a < n {
                 let f = self.items[a].is_folder();
@@ -2080,7 +2081,7 @@ impl Ui {
         }
     }
 
-    /// Vẽ ảnh thu nhỏ nếu có, không thì biểu tượng loại file.
+    /// Draws the thumbnail if there is one, otherwise the file type icon.
     pub fn draw_thumb(&mut self, it: &Item, q: R, rad: f32, icon: f32) {
         let (g, col) = cat_style(it.cat);
         if matches!(it.cat, Cat::Image | Cat::Video | Cat::Doc) {
@@ -2260,7 +2261,7 @@ impl Ui {
         let head = if l.flood_secs > 0 {
             format!("{} {}s", t("Telegram bắt chờ", "Telegram asked to wait"), l.flood_secs)
         } else if left > 0 {
-            format!("{} {left} file · {}/s", t("Đang truyền", "Transferring"), human(speed))
+            format!("{} {left} {} · {}/s", t("Đang truyền", "Transferring"), t("file", if left == 1 { "file" } else { "files" }), human(speed))
         } else if l.failed > 0 {
             format!("{} {}", l.failed, t("file lỗi", "failed"))
         } else if l.paused > 0 {
@@ -2348,7 +2349,7 @@ impl Ui {
         self.g.round(q, 12.0, th.card);
         self.g.stroke(q, 12.0, th.line, 1.0);
         self.on(q, Act::Nothing);
-        // Đặt lại trước khi tính vùng nóng, vì `hot` dựa vào việc menu đang mở.
+        // Reset before computing the hot area, because `hot` depends on whether a menu is open.
         self.menu = Some(m);
         let m = self.menu.as_ref().unwrap().items.iter().map(|i| i.as_ref().map(|i| (i.icon, i.label.clone(), i.act.clone(), i.danger))).collect::<Vec<_>>();
         let mut y = q.y + 6.0;
@@ -2402,7 +2403,7 @@ impl Ui {
         let _ = th;
     }
 
-    /// Nhãn khi kéo, tiến độ mở file, gợi ý.
+    /// Drag label, file opening progress, tooltip.
     fn draw_float(&mut self) {
         let th = self.th;
         if let Some((_, name, d, n)) = self.opening.clone() {
@@ -2442,7 +2443,7 @@ impl Ui {
     }
 }
 
-/// (năm, tháng, ngày) theo giờ địa phương.
+/// (year, month, day) in local time.
 fn civil(ts: i64) -> (i64, u32, u32) {
     let z = (ts + win::tz_offset()).div_euclid(86400) + 719_468;
     let era = z.div_euclid(146_097);

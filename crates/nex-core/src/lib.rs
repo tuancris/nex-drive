@@ -1,5 +1,5 @@
-//! Lõi NexDrive: mô hình dữ liệu, kho SQLite, đồng bộ nhật ký, truyền file.
-//! Không biết gì về Telegram hay Win32; Telegram nằm sau trait [`remote::Remote`].
+//! NexDrive core: data model, SQLite store, journal sync, file transfers.
+//! Knows nothing about Telegram or Win32; Telegram sits behind the [`remote::Remote`] trait.
 pub mod crypto;
 pub mod engine;
 pub mod lang;

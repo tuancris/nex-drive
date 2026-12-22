@@ -1,4 +1,4 @@
-//! Cấu hình, đăng nhập và dựng engine. Chạy trên tokio, báo về giao diện qua hàng đợi [`Post`].
+//! Configuration, sign-in and engine startup. Runs on tokio and reports to the UI through the [`Post`] queue.
 use crate::gfx::Pixels;
 use crate::media;
 use anyhow::{Result, anyhow};
@@ -61,14 +61,15 @@ pub struct Saved {
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct Config {
-    /// 0: theo hệ thống, 1: sáng, 2: tối.
+    /// 0: follow the system, 1: light, 2: dark.
     pub theme: u8,
-    pub english: bool,
+    /// `None`: the user has not chosen yet, see [`crate::win::default_english`].
+    pub english: Option<bool>,
     pub list: bool,
     pub api_id: i32,
     pub api_hash: String,
     pub account: Option<Saved>,
-    /// Dữ liệu tài khoản cần xoá sau khi đăng xuất.
+    /// Account data to delete after signing out.
     pub wipe: Vec<i64>,
 }
 
@@ -91,11 +92,11 @@ impl Config {
             let _ = std::fs::rename(tmp, p);
         }
     }
-    /// Khoá nhúng lúc build. Có khoá này thì người dùng chỉ cần quét QR.
+    /// Key embedded at build time. With it, users only need to scan the QR code.
     pub fn builtin() -> Option<(i32, String)> {
         pair(option_env!("NEXDRIVE_API_ID").map(Into::into), option_env!("NEXDRIVE_API_HASH").map(Into::into))
     }
-    /// Khoá API: nhúng lúc build, hoặc biến môi trường, hoặc người dùng tự nhập.
+    /// API key: embedded at build time, from environment variables, or entered by the user.
     pub fn creds(&self) -> Option<(i32, String)> {
         Self::builtin()
             .or_else(|| pair(std::env::var("NEXDRIVE_API_ID").ok(), std::env::var("NEXDRIVE_API_HASH").ok()))
@@ -116,7 +117,7 @@ impl Config {
 fn hooks(post: Post) -> Hooks {
     Hooks {
         emit: Box::new(move |e| match e {
-            // Giải mã ảnh ở luồng nền; giao diện chỉ nhận điểm ảnh.
+            // Images are decoded on a background thread; the UI only receives pixels.
             Event::Thumb { id, path } => {
                 let px = path.and_then(|p| media::decode(&p, 320));
                 post.send(Msg::Thumb(id, px));
@@ -179,7 +180,7 @@ async fn telegram(h: &Handle, post: &Post, cfg: &Config, input: &mut UnboundedRe
         let dir = root().join("accounts").join(acc.id.to_string());
         Engine::start(h, &dir, Arc::new(v) as Arc<dyn Remote>, hooks(post.clone()))
     };
-    // Đã có tài khoản: hiện ngay dữ liệu trên máy, mạng đồng bộ sau.
+    // Existing account: show local data right away and sync with the network afterwards.
     if let Some(a) = cfg.account.as_ref().filter(|_| file.exists()) {
         let acc = Account { id: a.id, name: a.name.clone(), phone: a.phone.clone() };
         let e = start(&acc, Vault::known(tg, a.vault, a.max_parts))?;

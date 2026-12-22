@@ -1,4 +1,4 @@
-//! Đăng nhập, xem ảnh và các hộp thoại.
+//! Sign-in, image viewer and dialogs.
 use crate::gfx::*;
 use crate::theme::cat_style;
 use crate::ui::*;
@@ -27,14 +27,14 @@ impl Ui {
 
     pub fn welcome(&mut self) {
         let th = self.th;
-        // Nửa trái: thương hiệu. Cửa sổ hẹp thì bỏ.
+        // Left half: branding. Dropped when the window is narrow.
         let left = if self.w > 860.0 { self.w * 0.44 } else { 0.0 };
         if left > 0.0 {
             self.g.gradient(r(0.0, 0.0, left, self.h), 0.0, C(0x1748C9, 1.0), C(0x0F93AE, 1.0));
             for (x, y, s, a) in [(0.92, 0.12, 190.0, 0.05), (0.08, 0.92, 260.0, 0.05), (0.80, 0.82, 90.0, 0.06)] {
                 self.g.circle(left * x, self.h * y, s, C(0xFFFFFF, a));
             }
-            // Vòng tròn không được tràn sang nửa phải.
+            // The circles must not spill into the right half.
             self.g.fill(r(left, 0.0, self.w - left, self.h), th.bg);
             let x = 56.0;
             let y = self.h * 0.5 - 150.0;
@@ -130,7 +130,7 @@ impl Ui {
                                     xx += 1;
                                 }
                                 if xx > a {
-                                    // Chồng nhẹ để không hở kẽ giữa các hàng.
+                                    // Overlap slightly so no gaps show between rows.
                                     let h = if yy + 1 < n { s + 0.4 } else { s };
                                     self.g.fill(r(q.x + 20.0 + a as f32 * s, q.y + 20.0 + yy as f32 * s, (xx - a) as f32 * s, h), ink);
                                 }
@@ -274,7 +274,7 @@ impl Ui {
     pub fn draw_modal(&mut self) {
         let th = self.th;
         let Some(m) = self.modal.take() else { return };
-        // `hot` cần biết hộp thoại đang mở, nên giữ chỗ trong lúc vẽ.
+        // `hot` needs to know that a dialog is open, so keep a placeholder while drawing.
         self.modal = Some(Modal::Settings);
         match &m {
             Modal::NewFolder | Modal::Rename(_) | Modal::NewAlbum(_) | Modal::RenameAlbum(_) => {
@@ -378,7 +378,7 @@ impl Ui {
             }
             Modal::Settings => self.settings(),
         }
-        // Các hành động chỉ chạy khi nhả chuột, nên trả hộp thoại về là an toàn.
+        // Actions only run on mouse release, so putting the dialog back is safe.
         self.modal = Some(m);
     }
 

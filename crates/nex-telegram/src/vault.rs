@@ -1,4 +1,4 @@
-//! Kho = một kênh riêng tư của chính người dùng.
+//! A vault is a private channel owned by the user.
 use crate::{Tg, err};
 use async_trait::async_trait;
 use grammers_tl_types::{enums, functions as f, types};
@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Nằm trong phần mô tả kênh, để máy khác nhận ra kho dù kênh đã đổi tên.
+/// Placed in the channel description so other devices recognize the vault even if the channel was renamed.
 const MARK: &str = "nexdrive-vault-v1";
 
 #[derive(Clone)]
@@ -27,7 +27,7 @@ pub struct Vault {
 }
 
 impl Vault {
-    /// Tìm kho đã có; chỉ tạo mới khi đã xem hết danh sách chat mà không thấy.
+    /// Finds the existing vault; only creates one after going through the whole chat list without finding it.
     pub async fn open(tg: Arc<Tg>, hint: Option<(i64, i64)>) -> RResult<Vault> {
         let mut found = None;
         if let Some((id, hash)) = hint
@@ -49,7 +49,7 @@ impl Vault {
         Ok(Vault { tg, id, hash, max_parts: if premium { 8000 } else { 4000 }, locs: Default::default() })
     }
 
-    /// Mở lại kho đã biết mà không cần mạng, để app hiện ra ngay cả khi ngoại tuyến.
+    /// Reopens a known vault without the network, so the app can start offline.
     pub fn known(tg: Arc<Tg>, (id, hash): (i64, i64), max_parts: u32) -> Vault {
         Vault { tg, id, hash, max_parts, locs: Default::default() }
     }
@@ -65,7 +65,7 @@ impl Vault {
                 enums::ChatFull::ChannelFull(c) => c.about.contains(MARK),
                 _ => false,
             }),
-            Err(RemoteErr::Other(_)) => Ok(false), // kênh đã bị xoá hoặc rời khỏi
+            Err(RemoteErr::Other(_)) => Ok(false), // the channel was deleted or left
             Err(e) => Err(e),
         }
     }
@@ -138,7 +138,7 @@ impl Vault {
                 for_import: false,
                 forum: false,
                 title: "NexDrive".into(),
-                about: format!("Kho dữ liệu của NexDrive. Đừng xoá kênh này. / NexDrive storage, do not delete. {MARK}"),
+                about: format!("NexDrive storage. Do not delete this channel. {MARK}"),
                 geo_point: None,
                 address: None,
                 ttl_period: None,
@@ -214,7 +214,7 @@ impl Vault {
             match self.tg.bulk(dc.unwrap_or(l.dc), &req).await {
                 Ok(enums::upload::File::File(f)) => return Ok(Some(f.bytes)),
                 Ok(_) => return Err(RemoteErr::Other("CDN".into())),
-                // file_reference hết hạn: lấy lại message để có cái mới.
+                // file_reference expired: fetch the message again to get a new one.
                 Err(e) if e.is("FILE_REFERENCE_*") => fresh = true,
                 Err(grammers_mtsender::InvocationError::Rpc(e)) if e.code == 303 && e.value.is_some() => {
                     dc = e.value.map(|v| v as i32)
@@ -255,7 +255,7 @@ fn list(m: enums::messages::Messages) -> Vec<enums::Message> {
     }
 }
 
-/// Kích thước ảnh lớn nhất còn tải được: (loại, byte).
+/// The largest photo size that can be downloaded: (type, bytes).
 fn largest(sizes: &[enums::PhotoSize]) -> Option<(String, u64)> {
     sizes
         .iter()
@@ -393,7 +393,7 @@ impl Remote for Vault {
         };
         let media = types::InputMediaUploadedDocument {
             nosound_video: false,
-            force_file: true, // giữ nguyên từng byte, không để Telegram nén lại
+            force_file: true, // keep every byte as is, do not let Telegram recompress it
             spoiler: false,
             file,
             thumb,
@@ -428,7 +428,7 @@ impl Remote for Vault {
             suggested_post: None,
         };
         let r = self.tg.call(&req).await.map_err(err)?;
-        // Không thấy ID trong phản hồi thì coi như đã gửi; lần đồng bộ tới sẽ thấy message.
+        // If the response has no ID, treat it as sent; the next sync will see the message.
         new_id(&r, random_id).ok_or(RemoteErr::Duplicate)
     }
 

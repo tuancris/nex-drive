@@ -1,4 +1,4 @@
-//! Máy chủ HTTP chỉ nghe trên 127.0.0.1, để trình phát video đọc từng đoạn mà không phải tải hết file.
+//! HTTP server that only listens on 127.0.0.1, so a video player can read ranges without downloading the whole file.
 use crate::engine::Inner;
 use crate::model::*;
 use anyhow::{Result, anyhow};
@@ -51,7 +51,7 @@ async fn serve(me: Arc<Inner>, s: TcpStream, token: String, port: u16) -> Result
     let mut p = req.split(' ');
     let (method, path) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
     let mut seg = path.split('/').skip(1);
-    // Kiểm tra Host chặn DNS rebinding; token chặn trang web khác đoán địa chỉ.
+    // The Host check blocks DNS rebinding; the token stops other websites from guessing the address.
     let ok = host == format!("127.0.0.1:{port}") && seg.next() == Some(&token) && matches!(method, "GET" | "HEAD");
     let info = seg.next().filter(|_| ok).and_then(|id| me.store.file(id).ok().flatten()).filter(|f| f.complete);
     let Some(f) = info else {
@@ -74,7 +74,7 @@ async fn serve(me: Arc<Inner>, s: TcpStream, token: String, port: u16) -> Result
     } else {
         ("200 OK", String::new())
     };
-    // `mime` không bao giờ trả HTML/SVG và `nosniff` cấm đoán lại, nên nội dung từ kênh không chạy được script.
+    // `mime` never returns HTML/SVG and `nosniff` forbids guessing, so channel content cannot run scripts.
     let head = format!(
         "HTTP/1.1 {code}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{cr}Accept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         mime(&f.item.name),
@@ -91,7 +91,7 @@ async fn serve(me: Arc<Inner>, s: TcpStream, token: String, port: u16) -> Result
         let (me, f) = (me.clone(), f.clone());
         tokio::spawn(async move { me.read_chunk(&f, i).await })
     };
-    // Đọc trước vài phần để phát mượt.
+    // Read a few parts ahead for smooth playback.
     let mut q = std::collections::VecDeque::new();
     let mut next = a / c;
     let mut cur = next;

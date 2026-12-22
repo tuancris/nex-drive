@@ -1,117 +1,119 @@
-# Kiến trúc NexDrive
+# NexDrive architecture
 
-Trạng thái: đã viết theo thiết kế này, 2026-12-22. Đã đăng nhập được bằng tài khoản Telegram thật. Các mục ghi **cần thử** thì chưa được kiểm chứng.
+Status: implemented as described here, 2026-12-22. Sign-in works with a real Telegram account. Items marked **needs testing** have not been verified yet.
 
-## 1. Đăng nhập
+## 1. Sign-in
 
-- App mang sẵn `api_id`/`api_hash` riêng của NexDrive. Người dùng không phải vào my.telegram.org.
-- Mặc định là quét QR. Số điện thoại + mã là đường dự phòng. Có bước mật khẩu 2FA cho cả hai.
-- Không có tài khoản NexDrive và không có server của NexDrive. Đăng nhập Telegram xong là vào app.
-- `api_id`/`api_hash` nạp lúc build từ biến môi trường (`tools/release.ps1`), không commit. Nhúng trong exe thì vẫn trích ra được, nên không coi là bí mật tuyệt đối.
-- Session tự cài qua trait `Session` của grammers, mã hoá bằng DPAPI theo user Windows. Không dùng `SqliteSession` có sẵn.
-- QR hết hạn sau khoảng 30 giây: tự làm mới, xử lý chuyển DC và `SESSION_PASSWORD_NEEDED`.
+- The app ships with NexDrive's own `api_id`/`api_hash`. Users never have to visit my.telegram.org.
+- QR code by default, with phone number + code as the fallback. Both support the two-step verification password.
+- There is no NexDrive account and no NexDrive server. Signing in to Telegram is all it takes.
+- `api_id`/`api_hash` are read from environment variables at build time (`tools/release.ps1`) and are never committed. They can still be extracted from the exe, so they are not treated as an absolute secret.
+- The session is a custom implementation of the grammers `Session` trait, encrypted with DPAPI for the Windows user. The bundled `SqliteSession` is not used.
+- A QR code expires after about 30 seconds: it is refreshed automatically, and DC migration and `SESSION_PASSWORD_NEEDED` are handled.
 
-## 2. Mô hình lưu trữ
+## 2. Storage model
 
-Một vault = một kênh riêng tư. Thư mục là dữ liệu của NexDrive, không phải kênh Telegram.
+One vault = one private channel. Folders are NexDrive data, not Telegram channels.
 
-Trong kênh có ba loại message:
+The channel contains three kinds of messages:
 
-| Loại | Nội dung |
+| Kind | Contents |
 |---|---|
-| Object | File, kèm caption nhỏ: phiên bản định dạng, UUID, tên gốc, UUID thư mục lúc upload, thứ tự phần |
-| Journal | Lô thao tác chỉ ghi thêm: tạo/đổi tên/di chuyển/gắn sao/xoá |
-| Snapshot | Bản nén toàn bộ cây thư mục, ghi định kỳ để khỏi đọc lại journal từ đầu |
+| Object | A file with a small caption: format version, UUID, original name, folder UUID at upload time, part index |
+| Journal | Append-only batches of operations: create/rename/move/star/delete |
+| Snapshot | A compressed copy of the whole folder tree, written periodically so the journal does not have to be read from the start |
 
-- SQLite trên máy là bản chiếu để đọc nhanh. Mất máy thì đọc snapshot mới nhất, rồi phát lại journal.
-- Mất cả snapshot lẫn journal thì quét caption vẫn lấy lại được file, tên và thư mục ban đầu.
-- Di chuyển 1.000 file là một lô journal, không forward hay upload lại.
-- Nhiều máy: thứ tự message ID trong kênh là thứ tự chung, thao tác sau thắng, nên không cần đồng hồ logic. Thao tác chưa gửi được phủ lại sau mỗi lần kéo. Hai máy tạo vòng lặp thư mục thì dựng lại từ kênh.
-- Tiền tố message: `nx1j` nhật ký, `nx1f` file, `nx1s` snapshot (mỗi 500 message), `nx1e` là lớp mã hoá bọc ngoài.
-- File không có tiền tố, do người dùng gửi từ app Telegram, được nhận vào thư mục gốc với ID suy ra từ message ID.
-- File vượt 4000 × 512 KiB = 2.097.152.000 byte (tài khoản thường) được chia phần. Tài khoản Premium dùng 8000 phần.
-- Tên file và cây thư mục nằm dạng rõ trong kênh, trừ khi bật vault mã hoá.
+- The local SQLite database is a projection for fast reads. On a new PC, NexDrive reads the latest snapshot and then replays the journal.
+- If both the snapshots and the journal are lost, scanning captions still recovers the files, their names and their original folders.
+- Moving 1,000 files is one journal batch, with no forwarding or re-uploading.
+- Multiple devices: message ID order in the channel is the shared order and the last operation wins, so no logical clock is needed. Unsent operations are reapplied after every pull. If two devices create a folder cycle, the state is rebuilt from the channel.
+- Message prefixes: `nx1j` journal, `nx1f` file, `nx1s` snapshot (every 500 messages), `nx1e` the outer encryption wrapper.
+- Files without a prefix, posted by the user from a Telegram app, are added to the root folder with an ID derived from the message ID.
+- Files larger than 4000 × 512 KiB = 2,097,152,000 bytes (regular accounts) are split into volumes. Premium accounts use 8000 parts.
+- File names and the folder tree are stored in plaintext in the channel unless vault encryption is on.
 
-**Cần thử:** độ dài caption thực tế, tốc độ dựng lại từ kênh lớn, hành vi khi hai máy ghi cùng lúc.
+**Needs testing:** real-world caption length, rebuild speed from a large channel, behavior when two devices write at the same time.
 
-## 3. Truyền file
+## 3. File transfers
 
-- Tự gọi `upload.getFile` / `upload.saveBigFilePart` để kiểm soát song song, thay vì dùng `iter_download` tuần tự.
-- Tối đa 3 file, mỗi file 8 phần, qua 3 kết nối dùng chung auth key. Trần chung 8 request, giảm nửa khi gặp flood wait, tăng dần tới 12.
-- Lưu bitmap các phần đã xong vào SQLite. Telegram chỉ giữ phần dở từ vài phút tới vài giờ, nên quá hạn thì upload lại từ đầu.
-- Khi nối tiếp phải kiểm tra file nguồn chưa đổi.
-- Tải vào file tạm, kiểm tra kích thước + BLAKE3 rồi mới đổi tên.
-- Flood wait được lưu lại và vẫn có hiệu lực sau khi mở lại app.
-- Media reference hết hạn thì lấy lại từ message ID.
+- Calls `upload.getFile` / `upload.saveBigFilePart` directly to control parallelism, instead of the sequential `iter_download`.
+- Up to 3 files at once with 8 parts each, over 3 connections that share one auth key. A global limit of 8 requests is halved on a flood wait and grows gradually up to 12.
+- A bitmap of finished parts is stored in SQLite. Telegram keeps unfinished parts for only a few minutes to a few hours; after that, the upload starts over.
+- Resuming requires checking that the source file has not changed.
+- Downloads go to a temporary file, which is renamed only after its size and BLAKE3 hash are verified.
+- Flood waits are persisted and still apply after the app restarts.
+- Expired media references are fetched again from the message ID.
 
-## 4. Luồng và giao diện
+## 4. Threads and UI
 
 ```text
 UI thread (Win32 + Direct2D/DirectWrite)
-   │ Command                 ▲ Event (PostMessage đánh thức)
+   │ Command                 ▲ Event (woken by PostMessage)
    ▼                         │
 nex-core ── tokio runtime ── nex-telegram ── Telegram
    ├── store     (SQLite)
-   └── stream    (HTTP trên 127.0.0.1, có token, để phát video)
+   └── stream    (HTTP on 127.0.0.1, token-protected, for video playback)
 ```
 
-- UI thread không chạm mạng hay giải mã ảnh. Ngoại lệ duy nhất với SQLite: đường dẫn trong hộp Chi tiết.
-- Danh sách và lưới chỉ vẽ phần đang nhìn thấy.
-- Có bàn phím, DPI theo từng màn hình và sáng/tối. **Chưa có UI Automation**, nên trình đọc màn hình chưa dùng được.
+- The UI thread never touches the network or decodes images. Its only SQLite access is the path shown in the Details dialog.
+- Lists and grids draw only what is visible.
+- Keyboard input, per-monitor DPI and light/dark themes are supported. **There is no UI Automation yet**, so screen readers do not work.
 
-## 5. Thư mục
+## 5. Directory layout
 
 ```text
 nex-drive/
-├── app/                 # exe: cửa sổ, vẽ, theme, màn hình, WIC, DPAPI
+├── app/                 # exe: window, rendering, theme, screens, WIC, DPAPI
 ├── crates/
-│   ├── nex-core/        # model, store, sync, transfer, crypto, stream, kênh giả lập
-│   └── nex-telegram/    # grammers, đăng nhập, session, kênh lưu trữ
+│   ├── nex-core/        # model, store, sync, transfer, crypto, stream, simulated channel
+│   └── nex-telegram/    # grammers, sign-in, session, storage channel
+├── installer/           # Windows installer (NSIS)
+├── tools/               # release script
 ├── assets/  docs/
 ```
 
-Hai crate cộng app. `nex-core` không phụ thuộc grammers hay Win32: nó định nghĩa trait `Remote` và `Hooks`; test và chế độ `--demo` dùng `LocalRemote`.
+Two crates plus the app. `nex-core` does not depend on grammers or Win32: it defines the `Remote` and `Hooks` traits, and tests and `--demo` mode use `LocalRemote`.
 
-## 6. Thư viện
+## 6. Libraries
 
-| Việc | Chọn |
+| Purpose | Choice |
 |---|---|
-| MTProto | `grammers` 0.12 (MIT/Apache-2.0), tắt `sqlite-storage` để không kéo thêm libsql |
-| SQLite | `rusqlite` bundled, WAL; tìm bằng cột đã bỏ dấu |
+| MTProto | `grammers` 0.12 (MIT/Apache-2.0), with `sqlite-storage` disabled to avoid pulling in libsql |
+| SQLite | `rusqlite` bundled, WAL; search uses a column with diacritics removed |
 | Win32/D2D | `windows` 0.62 |
-| Async | `tokio`, chỉ ở phía core |
-| Hash | `blake3` |
+| Async | `tokio`, on the core side only |
+| Hashing | `blake3` |
 
-## 7. Mã hoá
+## 7. Encryption
 
-- Khoá chính = Argon2id(mật khẩu, 64 MiB, 3 vòng). Muối và chuỗi kiểm tra nằm trong nhật ký dạng rõ; khoá lưu trên máy bằng DPAPI.
-- Mỗi file một khoá sinh từ khoá chính và ID file. Nonce là số thứ tự phần, nên một ID chỉ được dùng cho đúng một nội dung.
-- Lộ ra ngoài: số lượng, dung lượng và thời điểm file. File tải lên trước khi bật vẫn ở dạng rõ.
-- Máy thiếu khoá thì dừng đồng bộ, không gửi dạng rõ.
+- Master key = Argon2id(password, 64 MiB, 3 iterations). The salt and the check string are stored in plaintext in the journal; the key is stored on the PC with DPAPI.
+- Each file has its own key derived from the master key and the file ID. The nonce is the part index, so an ID may only ever be used for one content.
+- Still visible to others: the number, size and timing of files. Files uploaded before encryption was turned on stay in plaintext.
+- A device without the key stops syncing and never sends plaintext.
 
-## Chưa làm
+## Not done yet
 
-UI Automation, nhiều tài khoản cùng lúc, ký số, tự cập nhật, chạy ẩn ở khay hệ thống, kéo file từ app ra Explorer, macOS.
+UI Automation, multiple accounts at once, code signing, automatic updates, running in the system tray, dragging files from the app to Explorer, macOS.
 
-## 8. Bài học từ Telegram-Drive 4.7.1
+## 8. Lessons from Telegram-Drive 4.7.1
 
-Xem ở commit `a4f21e3`. Mã nguồn GPL-3.0: chỉ học ý tưởng, không chép code.
+Reviewed at commit `a4f21e3`. Its source is GPL-3.0: ideas only, no code was copied.
 
-| Họ làm | NexDrive |
+| Telegram-Drive | NexDrive |
 |---|---|
-| Bắt người dùng tự tạo `api_id` | Mang sẵn |
-| Mỗi thư mục là một kênh, danh sách phẳng có nhóm | Cây thư mục trong một vault |
-| `SqliteSession` không thấy lớp mã hoá | DPAPI |
-| Tải từng file tuần tự qua `iter_download` | Song song trong một file |
-| Kho 50.001 file chỉ trả về 50.000, đánh dấu partial | Không đặt trần cứng, phân trang |
-| Upload nối tiếp có kiểm tra digest | Học theo |
-| Flood wait sống qua khởi động lại | Học theo |
-| Ghi file tạm rồi publish nguyên tử | Học theo |
-| Chia file lớn kèm manifest và hash từng phần | Học theo, định dạng riêng |
+| Users must create their own `api_id` | Included |
+| Each folder is a channel, in a flat list with groups | A folder tree inside one vault |
+| `SqliteSession`, no encryption layer found | DPAPI |
+| Each file downloads sequentially through `iter_download` | Parallel within a file |
+| A library of 50,001 files returns only 50,000, marked partial | No hard limit, paginated |
+| Resumed uploads are verified by digest | Adopted |
+| Flood waits survive a restart | Adopted |
+| Write to a temporary file, then publish atomically | Adopted |
+| Large files split with a manifest and per-part hashes | Adopted, with our own format |
 
-## 9. Ràng buộc của Telegram
+## 9. Telegram's requirements
 
-- Tên app không được chứa "Telegram" (trừ dạng "Unofficial Telegram…") và không dùng logo của họ.
-- Phải nói rõ app dùng Telegram API, ở phần giới thiệu trong app và trang tải.
-- Tài khoản đăng nhập qua client không chính thức bị theo dõi tự động; lạm dụng có thể bị khoá. Không quảng cáo "không giới hạn", luôn khuyên giữ bản sao khác.
-- Nguồn: https://core.telegram.org/api/terms, https://core.telegram.org/api/obtaining_api_id, https://core.telegram.org/api/files, https://core.telegram.org/api/qr-login
+- The app name must not contain "Telegram" (except in the form "Unofficial Telegram…") and must not use its logo.
+- It must be clear that the app uses the Telegram API, both in the app's About section and on the download page.
+- Accounts that sign in through unofficial clients are monitored automatically, and abuse can lead to a ban. Never advertise "unlimited" storage, and always recommend keeping another copy.
+- Sources: https://core.telegram.org/api/terms, https://core.telegram.org/api/obtaining_api_id, https://core.telegram.org/api/files, https://core.telegram.org/api/qr-login
