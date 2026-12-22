@@ -1622,10 +1622,9 @@ impl Ui {
     pub fn logo(&mut self, q: R) {
         let th = self.th;
         self.g.gradient(q, q.w * 0.28, C(0x2F6BFF, 1.0), th.accent2);
-        // Chữ N gồm ba nét, nét chéo mờ hơn để gợi hình tờ giấy gấp.
         let (a, b, l, rr) = (q.y + q.h * 0.27, q.y + q.h * 0.73, q.x + q.w * 0.31, q.x + q.w * 0.69);
         let s = q.w * 0.11;
-        self.g.line(l, a, rr, b, C(0xFFFFFF, 0.6), s);
+        self.g.line(l, a, rr, b, C(0xFFFFFF, 1.0), s);
         self.g.line(l, a - s * 0.3, l, b + s * 0.3, C(0xFFFFFF, 1.0), s);
         self.g.line(rr, a - s * 0.3, rr, b + s * 0.3, C(0xFFFFFF, 1.0), s);
     }

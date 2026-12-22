@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/nexdrive.png" alt="Logo NexDrive" width="112"></p>
 <h1 align="center">NexDrive</h1>
-<p align="center"><strong>Biến tài khoản Telegram của bạn thành kho ảnh, video và tài liệu.</strong><br>Tải về, quét mã QR, dùng luôn.</p>
+<p align="center"><strong>Biến tài khoản Telegram của bạn thành kho ảnh, video và tài liệu.</strong><br>Cài đặt, quét mã QR, dùng luôn.</p>
 
 <p align="center">
   <a href="https://github.com/tuancris/nex-drive/releases/latest"><img alt="Bản mới nhất" src="https://img.shields.io/github/v/release/tuancris/nex-drive?label=t%E1%BA%A3i%20v%E1%BB%81&color=1f6feb"></a>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.exe"><strong>⬇ Tải NexDrive cho Windows</strong></a>
+  <a href="https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe"><strong>⬇ Tải NexDrive cho Windows</strong></a>
   · <a href="#bắt-đầu-trong-1-phút">Cách dùng</a>
   · <a href="#câu-hỏi-thường-gặp">Hỏi đáp</a>
   · <a href="#english">English</a>
@@ -20,14 +20,16 @@
 
 ## Bắt đầu trong 1 phút
 
-1. [Tải `NexDrive.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.exe) và mở lên. Chỉ một file, không cần cài đặt.
+1. [Tải `NexDrive-Setup.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe), mở lên và bấm **Tiến** cho tới khi xong. Không cần quyền quản trị.
 2. Trên điện thoại, mở **Telegram › Cài đặt › Thiết bị › Liên kết thiết bị**.
 3. Quét mã QR trên màn hình. Xong.
 
 Không cần tạo tài khoản mới và **không cần `api_id` hay `api_hash`**. Nếu không quét được, bạn có thể đăng nhập bằng số điện thoại. Tài khoản bật xác minh hai bước sẽ được hỏi thêm mật khẩu Telegram.
 
+Không muốn cài? Tải [`NexDrive.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.exe) và mở thẳng, chỉ một file.
+
 > [!NOTE]
-> File chưa được ký số nên Windows SmartScreen có thể cảnh báo. Chọn **Thông tin thêm › Vẫn chạy** nếu bạn tải từ đúng trang này. Mã SHA-256 để đối chiếu nằm cạnh file trong trang [Releases](https://github.com/tuancris/nex-drive/releases/latest).
+> File chưa được ký số nên Windows SmartScreen có thể cảnh báo. Chọn **Thông tin thêm › Vẫn chạy** nếu bạn tải từ đúng trang này. Mã SHA-256 để đối chiếu nằm trong `SHA256SUMS.txt` ở trang [Releases](https://github.com/tuancris/nex-drive/releases/latest).
 
 ## Vì sao là NexDrive
 
@@ -102,11 +104,11 @@ Chưa. macOS nằm trong kế hoạch.
 
 NexDrive đang ở bản thử nghiệm đầu tiên. Hãy bắt đầu với file không quan trọng, và [báo lỗi](https://github.com/tuancris/nex-drive/issues) nếu gặp.
 
-Chưa có: bộ cài đặt, ký số, tự cập nhật, chạy ẩn ở khay hệ thống, nhiều tài khoản, hỗ trợ trình đọc màn hình.
+Chưa có: ký số, tự cập nhật, chạy ẩn ở khay hệ thống, nhiều tài khoản, hỗ trợ trình đọc màn hình.
 
 ## Dành cho lập trình viên
 
-Cần Windows 10/11 x64, Rust 1.96 trở lên và Visual Studio Build Tools (C++).
+Cần Windows 10/11 x64, Rust 1.96 trở lên và Visual Studio Build Tools (C++). Muốn đóng gói bộ cài thì thêm NSIS 3.
 
 ```powershell
 git clone https://github.com/tuancris/nex-drive.git
@@ -121,6 +123,7 @@ cargo test -p nex-telegram -- --ignored      # bắt tay thật với máy chủ
 | `app/` | Cửa sổ, vẽ, giao diện, ảnh thu nhỏ, DPAPI |
 | `crates/nex-core/` | Mô hình, SQLite, đồng bộ, truyền file, mã hoá, kênh giả lập |
 | `crates/nex-telegram/` | Đăng nhập, phiên, kênh lưu trữ |
+| `installer/` | Bộ cài đặt cho Windows (NSIS) |
 
 <details>
 <summary><strong>Tự build bản có gắn khoá API</strong></summary>
@@ -130,7 +133,7 @@ Khoá API không nằm trong mã nguồn, nên bản bạn tự build sẽ hỏi
 ```powershell
 $env:NEXDRIVE_API_ID = "…"
 $env:NEXDRIVE_API_HASH = "…"
-powershell -ExecutionPolicy Bypass -File tools\release.ps1   # ra dist\NexDrive.exe
+powershell -ExecutionPolicy Bypass -File tools\release.ps1   # ra dist\NexDrive-Setup.exe và dist\NexDrive.exe
 ```
 
 Đừng commit hai giá trị này. Khoá đã gắn vào exe thì người rành kỹ thuật vẫn trích ra được.
@@ -139,7 +142,7 @@ powershell -ExecutionPolicy Bypass -File tools\release.ps1   # ra dist\NexDrive.
 
 ## English
 
-NexDrive is a lightweight native Windows app that turns your own Telegram account into a drive for photos, videos and documents. [Download `NexDrive.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.exe), scan the QR code with Telegram on your phone, and you are in. No API key, no extra account, no NexDrive server.
+NexDrive is a lightweight native Windows app that turns your own Telegram account into a drive for photos, videos and documents. [Download `NexDrive-Setup.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe), install it, scan the QR code with Telegram on your phone, and you are in. No API key, no extra account, no NexDrive server.
 
 It has nested folders, albums, a photo timeline, resumable parallel transfers, folder backup and optional end-to-end encryption. The interface is available in English from the sign-in screen. This is an early release, so keep another copy of anything important.
 

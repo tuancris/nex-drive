@@ -1,4 +1,4 @@
-# Build dist\NexDrive.exe with the API key embedded, so users only scan a QR code.
+# Build dist\NexDrive-Setup.exe and the portable dist\NexDrive.exe with the API key embedded, so users only scan a QR code.
 # Key source: NEXDRIVE_API_ID / NEXDRIVE_API_HASH, else the key already saved by NexDrive on this PC.
 # The key is never printed and never written to the source tree.
 $ErrorActionPreference = 'Stop'
@@ -46,6 +46,19 @@ if (Test-Path $out) {
     Move-Item $out (Join-Path $dist ('NexDrive-old-{0:yyyyMMddHHmmss}.exe' -f (Get-Date)))
 }
 Copy-Item $exe $out
-$sha = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
-[IO.File]::WriteAllText("$out.sha256", "$sha  NexDrive.exe`n")
-"OK  {0:N1} MB  sha256 {1}" -f ((Get-Item $out).Length / 1MB), $sha
+
+# Installer (NSIS 3).
+$nsis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+if (-not $nsis) { $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe' }
+if (-not (Test-Path $nsis)) { throw 'NSIS 3 is required: winget install NSIS.NSIS' }
+$version = [regex]::Match((Get-Content (Join-Path $root 'Cargo.toml') -Raw), '(?m)^version = "([\d.]+)"').Groups[1].Value
+$setup = Join-Path $dist 'NexDrive-Setup.exe'
+& $nsis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DEXE=$out" "/DOUT=$setup" (Join-Path $root 'installer\nexdrive.nsi')
+if ($LASTEXITCODE) { throw 'makensis failed' }
+
+$sums = foreach ($f in $setup, $out) {
+    $sha = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+    "$sha  $(Split-Path $f -Leaf)"
+    Write-Host ('OK  {0:N1} MB  {1}' -f ((Get-Item $f).Length / 1MB), $f)
+}
+[IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), ($sums -join "`n") + "`n")

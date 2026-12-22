@@ -187,7 +187,6 @@ async fn telegram(h: &Handle, post: &Post, cfg: &Config, input: &mut UnboundedRe
         post.send(Msg::Ready(e, acc));
         return Ok(());
     }
-    post.send(Msg::Connecting);
     let acc = match tg.me().await? {
         Some(a) => a,
         None => {

@@ -91,7 +91,7 @@ Hai crate cộng app. `nex-core` không phụ thuộc grammers hay Win32: nó đ
 
 ## Chưa làm
 
-UI Automation, nhiều tài khoản cùng lúc, bộ cài và ký số, tự cập nhật, chạy ẩn ở khay hệ thống, kéo file từ app ra Explorer, macOS.
+UI Automation, nhiều tài khoản cùng lúc, ký số, tự cập nhật, chạy ẩn ở khay hệ thống, kéo file từ app ra Explorer, macOS.
 
 ## 8. Bài học từ Telegram-Drive 4.7.1
 

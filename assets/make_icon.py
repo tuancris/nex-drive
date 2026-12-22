@@ -1,6 +1,6 @@
-"""Vẽ lại icon NexDrive: python assets/make_icon.py"""
+"""Vẽ lại icon NexDrive và ảnh của bộ cài: python assets/make_icon.py"""
 from pathlib import Path
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 N = 1024
 a, b = (0x2F, 0x6B, 0xFF), (0x12, 0xAF, 0xC0)
@@ -10,7 +10,7 @@ im = Image.composite(Image.new("RGB", (N, N), b), Image.new("RGB", (N, N), a), g
 ink = Image.new("RGBA", (N, N))
 d = ImageDraw.Draw(ink)
 t, u, l, r, s = .27 * N, .73 * N, .31 * N, .69 * N, int(.115 * N)
-d.line([(l, t), (r, u)], fill=(255, 255, 255, 150), width=s)
+d.line([(l, t), (r, u)], fill="white", width=s)
 for x in (l, r):
     d.rounded_rectangle([x - s / 2, t - s * .3, x + s / 2, u + s * .3], s * .2, fill="white")
 im.alpha_composite(ink)
@@ -20,3 +20,14 @@ im.putalpha(m)
 out = Path(__file__).parent
 im.resize((256, 256), Image.LANCZOS).save(out / "nexdrive.png")
 im.save(out / "nexdrive.ico", sizes=[(s, s) for s in (16, 20, 24, 32, 48, 64, 128, 256)])
+
+# Ảnh dọc ở trang chào của bộ cài (164x314 ở mức phóng 100%, vẽ gấp đôi cho màn hình nét).
+W, H = 328, 628
+g = Image.linear_gradient("L").resize((W, H))
+side = Image.composite(Image.new("RGB", (W, H), b), Image.new("RGB", (W, H), a), g)
+mark = ink.crop(ink.getbbox())
+mark = mark.resize((132, round(132 * mark.height / mark.width)), Image.LANCZOS)
+side.paste(mark, ((W - mark.width) // 2, 200), mark)
+font = ImageFont.truetype("segoeuib.ttf", 40)
+ImageDraw.Draw(side).text((W / 2, 200 + mark.height + 50), "NexDrive", font=font, fill="white", anchor="mm")
+side.save(out.parent / "installer" / "side.bmp")
