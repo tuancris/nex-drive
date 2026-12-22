@@ -1,0 +1,362 @@
+//! Lớp mỏng trên Direct2D/DirectWrite. Mọi toạ độ là DIP.
+use std::collections::HashMap;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::core::*;
+use windows_numerics::Vector2;
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct R {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+pub fn r(x: f32, y: f32, w: f32, h: f32) -> R {
+    R { x, y, w, h }
+}
+impl R {
+    pub fn has(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+    pub fn inset(&self, d: f32) -> R {
+        r(self.x + d, self.y + d, (self.w - 2.0 * d).max(0.0), (self.h - 2.0 * d).max(0.0))
+    }
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+    pub fn hits(&self, o: &R) -> bool {
+        self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
+    }
+    fn d2d(&self) -> D2D_RECT_F {
+        D2D_RECT_F { left: self.x, top: self.y, right: self.right(), bottom: self.bottom() }
+    }
+}
+
+/// 0xRRGGBB kèm độ mờ.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct C(pub u32, pub f32);
+impl C {
+    pub fn a(self, a: f32) -> C {
+        C(self.0, self.1 * a)
+    }
+    fn d2d(self) -> D2D1_COLOR_F {
+        let f = |s: u32| ((self.0 >> s) & 255) as f32 / 255.0;
+        D2D1_COLOR_F { r: f(16), g: f(8), b: f(0), a: self.1 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Al {
+    L,
+    C,
+    R,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Wt {
+    Normal,
+    Semi,
+    Bold,
+    Icon,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct Key {
+    text: String,
+    size: u32,
+    wt: Wt,
+    w: u32,
+    h: u32,
+    al: Al,
+    wrap: bool,
+}
+
+pub struct Pixels {
+    pub w: u32,
+    pub h: u32,
+    /// BGRA nhân sẵn alpha.
+    pub data: Vec<u8>,
+}
+
+pub struct Gfx {
+    d2d: ID2D1Factory,
+    dw: IDWriteFactory,
+    hwnd: HWND,
+    rt: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
+    formats: HashMap<(u32, Wt), IDWriteTextFormat>,
+    layouts: HashMap<Key, IDWriteTextLayout>,
+    text_font: HSTRING,
+    icon_font: HSTRING,
+    pub dpi: f32,
+    /// Tăng mỗi lần thiết bị bị tạo lại; bitmap cũ không dùng được nữa.
+    pub epoch: u32,
+}
+
+impl Gfx {
+    pub fn new(hwnd: HWND, dpi: f32) -> Result<Self> {
+        unsafe {
+            let d2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let mut fonts = None;
+            dw.GetSystemFontCollection(&mut fonts, false)?;
+            let fonts = fonts.unwrap();
+            let pick = |names: &[&str]| -> HSTRING {
+                for n in names {
+                    let (mut i, mut ok) = (0, BOOL(0));
+                    if fonts.FindFamilyName(&HSTRING::from(*n), &mut i, &mut ok).is_ok() && ok.as_bool() {
+                        return HSTRING::from(*n);
+                    }
+                }
+                HSTRING::from("Segoe UI")
+            };
+            Ok(Gfx {
+                text_font: pick(&["Segoe UI Variable Text", "Segoe UI"]),
+                icon_font: pick(&["Segoe Fluent Icons", "Segoe MDL2 Assets"]),
+                d2d,
+                dw,
+                hwnd,
+                rt: None,
+                formats: HashMap::new(),
+                layouts: HashMap::new(),
+                dpi,
+                epoch: 0,
+            })
+        }
+    }
+
+    fn px(&self) -> D2D_SIZE_U {
+        let mut c = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut c);
+        }
+        D2D_SIZE_U { width: (c.right.max(1)) as u32, height: (c.bottom.max(1)) as u32 }
+    }
+    pub fn size(&self) -> (f32, f32) {
+        let s = self.px();
+        (s.width as f32 * 96.0 / self.dpi, s.height as f32 * 96.0 / self.dpi)
+    }
+    pub fn resize(&mut self) {
+        let s = self.px();
+        if let Some((rt, _)) = &self.rt
+            && unsafe { rt.Resize(&s) }.is_err()
+        {
+            self.rt = None;
+        }
+    }
+    pub fn set_dpi(&mut self, dpi: f32) {
+        self.dpi = dpi;
+        if let Some((rt, _)) = &self.rt {
+            unsafe { rt.SetDpi(dpi, dpi) }
+        }
+    }
+
+    pub fn begin(&mut self, bg: C) -> Result<()> {
+        unsafe {
+            if self.rt.is_none() {
+                let p = D2D1_RENDER_TARGET_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                    dpiX: self.dpi,
+                    dpiY: self.dpi,
+                    ..Default::default()
+                };
+                let h = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd: self.hwnd,
+                    pixelSize: self.px(),
+                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                };
+                let rt = self.d2d.CreateHwndRenderTarget(&p, &h)?;
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let b = rt.CreateSolidColorBrush(&bg.d2d(), None)?;
+                self.rt = Some((rt, b));
+                self.epoch += 1;
+            }
+            let rt = self.t();
+            rt.BeginDraw();
+            rt.Clear(Some(&bg.d2d()));
+        }
+        Ok(())
+    }
+    /// `false` nếu mất thiết bị và cần vẽ lại.
+    pub fn end(&mut self) -> bool {
+        if self.layouts.len() > 3000 {
+            self.layouts.clear();
+        }
+        if unsafe { self.t().EndDraw(None, None) }.is_err() {
+            self.rt = None;
+            return false;
+        }
+        true
+    }
+    fn t(&self) -> &ID2D1HwndRenderTarget {
+        &self.rt.as_ref().expect("gọi begin trước").0
+    }
+    fn br(&self, c: C) -> &ID2D1SolidColorBrush {
+        let b = &self.rt.as_ref().expect("gọi begin trước").1;
+        unsafe { b.SetColor(&c.d2d()) }
+        b
+    }
+
+    pub fn fill(&self, q: R, c: C) {
+        unsafe { self.t().FillRectangle(&q.d2d(), self.br(c)) }
+    }
+    pub fn round(&self, q: R, rad: f32, c: C) {
+        unsafe { self.t().FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, self.br(c)) }
+    }
+    pub fn stroke(&self, q: R, rad: f32, c: C, w: f32) {
+        let q = q.inset(w / 2.0);
+        unsafe {
+            self.t().DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, self.br(c), w, None)
+        }
+    }
+    pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, c: C, w: f32) {
+        unsafe { self.t().DrawLine(Vector2 { X: x1, Y: y1 }, Vector2 { X: x2, Y: y2 }, self.br(c), w, None) }
+    }
+    pub fn circle(&self, x: f32, y: f32, rad: f32, c: C) {
+        unsafe { self.t().FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: x, Y: y }, radiusX: rad, radiusY: rad }, self.br(c)) }
+    }
+    pub fn shadow(&self, q: R, rad: f32, depth: f32, alpha: f32) {
+        for i in (1..=10).rev() {
+            let d = depth * i as f32 / 10.0;
+            let s = r(q.x - d, q.y - d + depth * 0.35, q.w + 2.0 * d, q.h + 2.0 * d);
+            self.round(s, rad + d, C(0, alpha / 26.0));
+        }
+    }
+    pub fn gradient(&self, q: R, rad: f32, a: C, b: C) {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: a.d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: b.d2d() },
+            ];
+            let Ok(s) = self.t().CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: q.x, Y: q.y },
+                endPoint: Vector2 { X: q.right(), Y: q.bottom() },
+            };
+            if let Ok(g) = self.t().CreateLinearGradientBrush(&p, None, &s) {
+                self.t().FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, &g);
+            }
+        }
+    }
+    pub fn clip(&self, q: R) {
+        unsafe { self.t().PushAxisAlignedClip(&q.d2d(), D2D1_ANTIALIAS_MODE_ALIASED) }
+    }
+    pub fn unclip(&self) {
+        unsafe { self.t().PopAxisAlignedClip() }
+    }
+
+    fn layout(&mut self, text: &str, size: f32, wt: Wt, w: f32, h: f32, al: Al, wrap: bool) -> Option<IDWriteTextLayout> {
+        let k = Key { text: text.into(), size: size.to_bits(), wt, w: w.to_bits(), h: h.to_bits(), al, wrap };
+        if let Some(l) = self.layouts.get(&k) {
+            return Some(l.clone());
+        }
+        unsafe {
+            if !self.formats.contains_key(&(k.size, wt)) {
+                let weight = match wt {
+                    Wt::Normal | Wt::Icon => DWRITE_FONT_WEIGHT_NORMAL,
+                    Wt::Semi => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    Wt::Bold => DWRITE_FONT_WEIGHT_BOLD,
+                };
+                let font = if wt == Wt::Icon { &self.icon_font } else { &self.text_font };
+                let f = self
+                    .dw
+                    .CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("vi-vn"))
+                    .ok()?;
+                self.formats.insert((k.size, wt), f);
+            }
+            let f = &self.formats[&(k.size, wt)];
+            let u: Vec<u16> = text.encode_utf16().collect();
+            let l = self.dw.CreateTextLayout(&u, f, w.max(0.0), h.max(0.0)).ok()?;
+            let _ = l.SetTextAlignment(match al {
+                Al::L => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Al::C => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Al::R => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            });
+            if wrap {
+                let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            } else {
+                let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+            if wt != Wt::Icon
+                && let Ok(sign) = self.dw.CreateEllipsisTrimmingSign(f)
+            {
+                let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                let _ = l.SetTrimming(&t, &sign);
+            }
+            self.layouts.insert(k, l.clone());
+            Some(l)
+        }
+    }
+
+    /// Một dòng, canh giữa theo chiều dọc, thừa thì cắt bằng dấu ba chấm.
+    pub fn text(&mut self, s: &str, q: R, size: f32, wt: Wt, al: Al, c: C) {
+        if let Some(l) = self.layout(s, size, wt, q.w, q.h, al, false) {
+            unsafe {
+                self.t().DrawTextLayout(Vector2 { X: q.x, Y: q.y }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
+            }
+        }
+    }
+    /// Nhiều dòng, canh từ trên xuống. Trả về chiều cao thật.
+    pub fn para(&mut self, s: &str, q: R, size: f32, wt: Wt, al: Al, c: C) -> f32 {
+        let Some(l) = self.layout(s, size, wt, q.w, q.h, al, true) else { return 0.0 };
+        unsafe {
+            self.t().DrawTextLayout(Vector2 { X: q.x, Y: q.y }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT)
+        }
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = l.GetMetrics(&mut m);
+        }
+        m.height
+    }
+    pub fn icon(&mut self, g: char, q: R, size: f32, c: C) {
+        if let Some(l) = self.layout(g.encode_utf8(&mut [0; 4]), size, Wt::Icon, q.w, q.h, Al::C, false) {
+            unsafe { self.t().DrawTextLayout(Vector2 { X: q.x, Y: q.y }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_NONE) }
+        }
+    }
+    pub fn width(&mut self, s: &str, size: f32, wt: Wt) -> f32 {
+        let Some(l) = self.layout(s, size, wt, 4096.0, 40.0, Al::L, false) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = l.GetMetrics(&mut m);
+        }
+        m.widthIncludingTrailingWhitespace
+    }
+
+    pub fn bitmap(&self, p: &Pixels) -> Option<ID2D1Bitmap> {
+        let f = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let s = D2D_SIZE_U { width: p.w, height: p.h };
+        unsafe { self.rt.as_ref()?.0.CreateBitmap(s, Some(p.data.as_ptr() as _), p.w * 4, &f).ok() }
+    }
+    pub fn image(&self, b: &ID2D1Bitmap, q: R, alpha: f32) {
+        unsafe { self.t().DrawBitmap(b, Some(&q.d2d()), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
+    }
+    /// Ảnh phủ kín khung bo góc, cắt phần thừa.
+    pub fn cover(&self, b: &ID2D1Bitmap, q: R, rad: f32) {
+        unsafe {
+            let s = b.GetSize();
+            let k = (q.w / s.width).max(q.h / s.height);
+            let Ok(br) = self.t().CreateBitmapBrush(b, None, None) else { return };
+            br.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            br.SetTransform(&windows_numerics::Matrix3x2 {
+                M11: k,
+                M12: 0.0,
+                M21: 0.0,
+                M22: k,
+                M31: q.x + (q.w - s.width * k) / 2.0,
+                M32: q.y + (q.h - s.height * k) / 2.0,
+            });
+            self.t().FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: q.d2d(), radiusX: rad, radiusY: rad }, &br);
+        }
+    }
+}

@@ -49,6 +49,11 @@ impl Vault {
         Ok(Vault { tg, id, hash, max_parts: if premium { 8000 } else { 4000 }, locs: Default::default() })
     }
 
+    /// Mở lại kho đã biết mà không cần mạng, để app hiện ra ngay cả khi ngoại tuyến.
+    pub fn known(tg: Arc<Tg>, (id, hash): (i64, i64), max_parts: u32) -> Vault {
+        Vault { tg, id, hash, max_parts, locs: Default::default() }
+    }
+
     pub fn hint(&self) -> (i64, i64) {
         (self.id, self.hash)
     }

@@ -74,9 +74,9 @@ async fn serve(me: Arc<Inner>, s: TcpStream, token: String, port: u16) -> Result
     } else {
         ("200 OK", String::new())
     };
-    // `sandbox` để nội dung từ kênh không chạy được script nếu trình duyệt mở nó.
+    // `mime` không bao giờ trả HTML/SVG và `nosniff` cấm đoán lại, nên nội dung từ kênh không chạy được script.
     let head = format!(
-        "HTTP/1.1 {code}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{cr}Accept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{cr}Accept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         mime(&f.item.name),
         b - a + 1
     );

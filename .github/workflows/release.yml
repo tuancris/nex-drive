@@ -1,0 +1,21 @@
+# Đẩy tag v* thì đăng NexDrive.exe lên trang Releases.
+# Exe được build trên máy phát hành bằng tools/release.ps1 (khoá API không nằm trong repo),
+# rồi đẩy lên nhánh `download`.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: download
+      - run: sha256sum -c NexDrive.exe.sha256
+      - run: gh release create "$TAG" NexDrive.exe NexDrive.exe.sha256 --repo "$GITHUB_REPOSITORY" --verify-tag --title "NexDrive $TAG" --notes-file NOTES.md
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}

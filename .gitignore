@@ -1,4 +1,6 @@
 target/
 .env
+.env.*
 *.session
+config.json
 /dist/

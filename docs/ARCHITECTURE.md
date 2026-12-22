@@ -1,13 +1,13 @@
 # Kiến trúc NexDrive
 
-Trạng thái: đề xuất, 2026-12-22. Các mục ghi **cần thử** phải qua proof of concept mới được coi là chốt.
+Trạng thái: đã viết theo thiết kế này, 2026-12-22. Đã đăng nhập được bằng tài khoản Telegram thật. Các mục ghi **cần thử** thì chưa được kiểm chứng.
 
 ## 1. Đăng nhập
 
 - App mang sẵn `api_id`/`api_hash` riêng của NexDrive. Người dùng không phải vào my.telegram.org.
 - Mặc định là quét QR. Số điện thoại + mã là đường dự phòng. Có bước mật khẩu 2FA cho cả hai.
 - Không có tài khoản NexDrive và không có server của NexDrive. Đăng nhập Telegram xong là vào app.
-- `api_id`/`api_hash` nạp lúc build từ biến môi trường, không commit. Nhúng trong exe thì vẫn trích ra được, nên không coi là bí mật tuyệt đối.
+- `api_id`/`api_hash` nạp lúc build từ biến môi trường (`tools/release.ps1`), không commit. Nhúng trong exe thì vẫn trích ra được, nên không coi là bí mật tuyệt đối.
 - Session tự cài qua trait `Session` của grammers, mã hoá bằng DPAPI theo user Windows. Không dùng `SqliteSession` có sẵn.
 - QR hết hạn sau khoảng 30 giây: tự làm mới, xử lý chuyển DC và `SESSION_PASSWORD_NEEDED`.
 
@@ -26,8 +26,10 @@ Trong kênh có ba loại message:
 - SQLite trên máy là bản chiếu để đọc nhanh. Mất máy thì đọc snapshot mới nhất, rồi phát lại journal.
 - Mất cả snapshot lẫn journal thì quét caption vẫn lấy lại được file, tên và thư mục ban đầu.
 - Di chuyển 1.000 file là một lô journal, không forward hay upload lại.
-- Nhiều máy: mỗi thao tác có ID thiết bị + đồng hồ logic. Trùng thì thao tác sau thắng; nội dung khác nhau thì giữ cả hai bản.
-- File vượt 4000 × 512 KiB = 2.097.152.000 byte (tài khoản thường) được chia phần. Giới hạn đọc từ config của Telegram, không viết cứng.
+- Nhiều máy: thứ tự message ID trong kênh là thứ tự chung, thao tác sau thắng, nên không cần đồng hồ logic. Thao tác chưa gửi được phủ lại sau mỗi lần kéo. Hai máy tạo vòng lặp thư mục thì dựng lại từ kênh.
+- Tiền tố message: `nx1j` nhật ký, `nx1f` file, `nx1s` snapshot (mỗi 500 message), `nx1e` là lớp mã hoá bọc ngoài.
+- File không có tiền tố, do người dùng gửi từ app Telegram, được nhận vào thư mục gốc với ID suy ra từ message ID.
+- File vượt 4000 × 512 KiB = 2.097.152.000 byte (tài khoản thường) được chia phần. Tài khoản Premium dùng 8000 phần.
 - Tên file và cây thư mục nằm dạng rõ trong kênh, trừ khi bật vault mã hoá.
 
 **Cần thử:** độ dài caption thực tế, tốc độ dựng lại từ kênh lớn, hành vi khi hai máy ghi cùng lúc.
@@ -35,7 +37,7 @@ Trong kênh có ba loại message:
 ## 3. Truyền file
 
 - Tự gọi `upload.getFile` / `upload.saveBigFilePart` để kiểm soát song song, thay vì dùng `iter_download` tuần tự.
-- Số request song song tự tăng giảm theo tốc độ và flood wait; có trần cho mỗi file và cho cả tài khoản.
+- Tối đa 3 file, mỗi file 8 phần, qua 3 kết nối dùng chung auth key. Trần chung 8 request, giảm nửa khi gặp flood wait, tăng dần tới 12.
 - Lưu bitmap các phần đã xong vào SQLite. Telegram chỉ giữ phần dở từ vài phút tới vài giờ, nên quá hạn thì upload lại từ đầu.
 - Khi nối tiếp phải kiểm tra file nguồn chưa đổi.
 - Tải vào file tạm, kiểm tra kích thước + BLAKE3 rồi mới đổi tên.
@@ -49,49 +51,47 @@ UI thread (Win32 + Direct2D/DirectWrite)
    │ Command                 ▲ Event (PostMessage đánh thức)
    ▼                         │
 nex-core ── tokio runtime ── nex-telegram ── Telegram
-   ├── nex-store   (SQLite, một luồng ghi)
-   └── nex-media   (thumbnail qua WIC, luồng riêng)
+   ├── store     (SQLite)
+   └── stream    (HTTP trên 127.0.0.1, có token, để phát video)
 ```
 
-- UI thread không chạm mạng, SQLite hay giải mã ảnh.
-- Danh sách và lưới chỉ vẽ phần đang nhìn thấy, truy vấn theo trang.
-- Điều khiển tự vẽ phải có UI Automation, bàn phím, DPI theo từng màn hình và chế độ sáng/tối.
+- UI thread không chạm mạng hay giải mã ảnh. Ngoại lệ duy nhất với SQLite: đường dẫn trong hộp Chi tiết.
+- Danh sách và lưới chỉ vẽ phần đang nhìn thấy.
+- Có bàn phím, DPI theo từng màn hình và sáng/tối. **Chưa có UI Automation**, nên trình đọc màn hình chưa dùng được.
 
 ## 5. Thư mục
 
 ```text
 nex-drive/
-├── app/                 # exe: cửa sổ, vẽ, theme, view
-│   └── src/win/
+├── app/                 # exe: cửa sổ, vẽ, theme, màn hình, WIC, DPAPI
 ├── crates/
-│   ├── nex-core/        # model, lệnh/sự kiện, cây thư mục, bộ lập lịch transfer
-│   ├── nex-telegram/    # grammers, đăng nhập, session, định dạng message
-│   ├── nex-store/       # SQLite, migration, tìm kiếm FTS5
-│   └── nex-media/       # thumbnail, preview, cache có giới hạn
-├── assets/  docs/  packaging/
+│   ├── nex-core/        # model, store, sync, transfer, crypto, stream, kênh giả lập
+│   └── nex-telegram/    # grammers, đăng nhập, session, kênh lưu trữ
+├── assets/  docs/
 ```
 
-Bốn crate thay cho mười ba của bản phác thảo; tách thêm khi có lý do. Bỏ C ABI, vì UI cũng là Rust và macOS gọi AppKit được qua `objc2`. `nex-core` không phụ thuộc grammers: nó định nghĩa trait, `nex-telegram` cài đặt, test dùng bản giả.
+Hai crate cộng app. `nex-core` không phụ thuộc grammers hay Win32: nó định nghĩa trait `Remote` và `Hooks`; test và chế độ `--demo` dùng `LocalRemote`.
 
 ## 6. Thư viện
 
 | Việc | Chọn |
 |---|---|
 | MTProto | `grammers` 0.12 (MIT/Apache-2.0), tắt `sqlite-storage` để không kéo thêm libsql |
-| SQLite | `rusqlite` bundled, WAL, FTS5 |
+| SQLite | `rusqlite` bundled, WAL; tìm bằng cột đã bỏ dấu |
 | Win32/D2D | `windows` 0.62 |
 | Async | `tokio`, chỉ ở phía core |
 | Hash | `blake3` |
 
-## 7. Thứ tự làm
+## 7. Mã hoá
 
-1. **PoC dòng lệnh:** QR + 2FA, tạo vault, upload/download file lớn, ngắt giữa chừng rồi nối tiếp, xoá DB rồi dựng lại từ kênh.
-2. **Lõi:** schema, journal/snapshot, hàng đợi transfer, Telegram giả để test.
-3. **UI:** đăng nhập, lưới ảnh, danh sách, kéo thả, khay transfer, tìm kiếm.
-4. **Bộ sưu tập:** album, tag, timeline, xem ảnh/video, thùng rác.
-5. **Sau đó:** backup thư mục, vault mã hoá, nhiều tài khoản, macOS.
+- Khoá chính = Argon2id(mật khẩu, 64 MiB, 3 vòng). Muối và chuỗi kiểm tra nằm trong nhật ký dạng rõ; khoá lưu trên máy bằng DPAPI.
+- Mỗi file một khoá sinh từ khoá chính và ID file. Nonce là số thứ tự phần, nên một ID chỉ được dùng cho đúng một nội dung.
+- Lộ ra ngoài: số lượng, dung lượng và thời điểm file. File tải lên trước khi bật vẫn ở dạng rõ.
+- Máy thiếu khoá thì dừng đồng bộ, không gửi dạng rõ.
 
-Chỉ sang bước 2 khi bước 1 chạy được với tài khoản thử nghiệm.
+## Chưa làm
+
+UI Automation, nhiều tài khoản cùng lúc, bộ cài và ký số, tự cập nhật, chạy ẩn ở khay hệ thống, kéo file từ app ra Explorer, macOS.
 
 ## 8. Bài học từ Telegram-Drive 4.7.1
 

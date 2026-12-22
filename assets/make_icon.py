@@ -1,0 +1,22 @@
+"""Vẽ lại icon NexDrive: python assets/make_icon.py"""
+from pathlib import Path
+from PIL import Image, ImageDraw
+
+N = 1024
+a, b = (0x2F, 0x6B, 0xFF), (0x12, 0xAF, 0xC0)
+g = Image.linear_gradient("L").resize((N, N))
+g = Image.blend(g, g.rotate(90), 0.5)
+im = Image.composite(Image.new("RGB", (N, N), b), Image.new("RGB", (N, N), a), g).convert("RGBA")
+ink = Image.new("RGBA", (N, N))
+d = ImageDraw.Draw(ink)
+t, u, l, r, s = .27 * N, .73 * N, .31 * N, .69 * N, int(.115 * N)
+d.line([(l, t), (r, u)], fill=(255, 255, 255, 150), width=s)
+for x in (l, r):
+    d.rounded_rectangle([x - s / 2, t - s * .3, x + s / 2, u + s * .3], s * .2, fill="white")
+im.alpha_composite(ink)
+m = Image.new("L", (N, N))
+ImageDraw.Draw(m).rounded_rectangle([0, 0, N - 1, N - 1], int(N * .27), fill=255)
+im.putalpha(m)
+out = Path(__file__).parent
+im.resize((256, 256), Image.LANCZOS).save(out / "nexdrive.png")
+im.save(out / "nexdrive.ico", sizes=[(s, s) for s in (16, 20, 24, 32, 48, 64, 128, 256)])

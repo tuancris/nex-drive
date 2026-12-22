@@ -1,0 +1,502 @@
+//! Đăng nhập, xem ảnh và các hộp thoại.
+use crate::gfx::*;
+use crate::theme::cat_style;
+use crate::ui::*;
+use nex_core::lang::t;
+use nex_core::*;
+
+const WHITE: C = C(0xFFFFFF, 1.0);
+const API_URL: &str = "https://my.telegram.org/apps";
+
+impl Ui {
+    fn input(&mut self, q: R, f: Field) {
+        let (on, c, th) = (self.focus == f, self.caret(), self.th);
+        let e = if f == Field::A { &mut self.fa } else { &mut self.fb };
+        e.draw(&mut self.g, &th, q, on, c);
+        self.on(q, Act::Focus(f));
+    }
+    fn link(&mut self, q: R, s: &str, act: Act) {
+        let w = self.g.width(s, 13.5, Wt::Semi);
+        let q = r(q.x + (q.w - w) / 2.0 - 8.0, q.y, w + 16.0, q.h);
+        if self.hot(q) {
+            self.g.round(q, 7.0, self.th.hover);
+        }
+        self.g.text(s, q, 13.5, Wt::Semi, Al::C, self.th.accent);
+        self.on(q, act);
+    }
+
+    pub fn welcome(&mut self) {
+        let th = self.th;
+        // Nửa trái: thương hiệu. Cửa sổ hẹp thì bỏ.
+        let left = if self.w > 860.0 { self.w * 0.44 } else { 0.0 };
+        if left > 0.0 {
+            self.g.gradient(r(0.0, 0.0, left, self.h), 0.0, C(0x1748C9, 1.0), C(0x0F93AE, 1.0));
+            for (x, y, s, a) in [(0.92, 0.12, 190.0, 0.05), (0.08, 0.92, 260.0, 0.05), (0.80, 0.82, 90.0, 0.06)] {
+                self.g.circle(left * x, self.h * y, s, C(0xFFFFFF, a));
+            }
+            // Vòng tròn không được tràn sang nửa phải.
+            self.g.fill(r(left, 0.0, self.w - left, self.h), th.bg);
+            let x = 56.0;
+            let y = self.h * 0.5 - 150.0;
+            self.logo(r(x, y, 60.0, 60.0));
+            self.g.stroke(r(x, y, 60.0, 60.0), 17.0, C(0xFFFFFF, 0.25), 1.0);
+            self.g.text("NexDrive", r(x, y + 78.0, left - x, 48.0), 38.0, Wt::Bold, Al::L, WHITE);
+            self.g.para(
+                t("Bộ sưu tập ảnh, video và tài liệu của bạn, cất trong chính tài khoản Telegram của bạn.", "Your photos, videos and documents, kept in your own Telegram account."),
+                r(x, y + 134.0, left - x - 40.0, 90.0),
+                16.0,
+                Wt::Normal,
+                Al::L,
+                C(0xFFFFFF, 0.88),
+            );
+            let mut y = y + 222.0;
+            for s in [
+                t("Không cần tài khoản riêng, không qua máy chủ trung gian", "No extra account, no server in between"),
+                t("Tải song song, tự nối tiếp khi rớt mạng", "Parallel transfers that resume on their own"),
+                t("Đổi máy vẫn còn nguyên thư mục", "Switch PCs and keep your folders"),
+            ] {
+                self.g.icon('\u{E73E}', r(x, y, 20.0, 26.0), 13.0, WHITE);
+                self.g.text(s, r(x + 30.0, y, left - x - 40.0, 26.0), 13.5, Wt::Normal, Al::L, C(0xFFFFFF, 0.88));
+                y += 30.0;
+            }
+            self.g.text(
+                t("Ứng dụng độc lập dùng Telegram API, không thuộc Telegram.", "Independent app using the Telegram API, not affiliated with Telegram."),
+                r(x, self.h - 44.0, left - x - 20.0, 20.0),
+                11.5,
+                Wt::Normal,
+                Al::L,
+                C(0xFFFFFF, 0.65),
+            );
+        }
+        let cx = left + (self.w - left) / 2.0;
+        let col = r(cx - 170.0, (self.h - 500.0) / 2.0, 340.0, 500.0);
+        let (title, step) = match &self.screen {
+            Screen::Boot(s) => (s.clone(), None),
+            Screen::Setup => (t("Kết nối Telegram API", "Connect the Telegram API").into(), None),
+            Screen::Login(s) => (t("Đăng nhập bằng Telegram", "Sign in with Telegram").into(), Some(s.clone())),
+            Screen::Main => return,
+        };
+        if matches!(self.screen, Screen::Boot(_)) {
+            let y = self.h / 2.0 - 30.0;
+            self.logo(r(cx - 28.0, y - 50.0, 56.0, 56.0));
+            self.g.para(&title, r(cx - 200.0, y + 30.0, 400.0, 80.0), 14.5, Wt::Normal, Al::C, th.sub);
+            return;
+        }
+        self.g.text(&title, r(col.x - 40.0, col.y, col.w + 80.0, 34.0), 23.0, Wt::Bold, Al::C, th.text);
+        let mut y = col.y + 44.0;
+        let sub = |ui: &mut Ui, s: &str, y: &mut f32| {
+            *y += ui.g.para(s, r(col.x, *y, col.w, 100.0), 13.5, Wt::Normal, Al::C, th.sub) + 22.0;
+        };
+        match step {
+            None => {
+                sub(
+                    self,
+                    t(
+                        "Bản build này chưa gắn khoá API. Tạo khoá miễn phí tại my.telegram.org rồi điền vào đây, chỉ một lần.",
+                        "This build has no API key. Create one for free at my.telegram.org and enter it here, just once.",
+                    ),
+                    &mut y,
+                );
+                self.input(r(col.x, y, col.w, 42.0), Field::A);
+                self.input(r(col.x, y + 52.0, col.w, 42.0), Field::B);
+                self.button(r(col.x, y + 112.0, col.w, 42.0), None, t("Tiếp tục", "Continue"), true, false, Act::Setup);
+                self.link(r(col.x, y + 168.0, col.w, 30.0), t("Mở my.telegram.org", "Open my.telegram.org"), Act::Web(API_URL));
+                self.link(r(col.x, y + 200.0, col.w, 30.0), t("Dùng thử không cần Telegram", "Try it without Telegram"), Act::Demo);
+                y += 240.0;
+            }
+            Some(Step::Qr(u)) => {
+                sub(
+                    self,
+                    t(
+                        "Trên điện thoại, mở Telegram › Cài đặt › Thiết bị › Liên kết thiết bị rồi quét mã này.",
+                        "On your phone open Telegram › Settings › Devices › Link Desktop Device and scan this code.",
+                    ),
+                    &mut y,
+                );
+                let q = r(cx - 128.0, y, 256.0, 256.0);
+                self.g.shadow(q, 20.0, 18.0, 0.2);
+                self.g.round(q, 20.0, WHITE);
+                self.g.stroke(q, 20.0, th.line, 1.0);
+                match u.as_deref().and_then(|u| qrcodegen::QrCode::encode_text(u, qrcodegen::QrCodeEcc::Quartile).ok()) {
+                    Some(c) => {
+                        let n = c.size();
+                        let s = (q.w - 40.0) / n as f32;
+                        let ink = C(0x10203F, 1.0);
+                        for yy in 0..n {
+                            let mut xx = 0;
+                            while xx < n {
+                                let a = xx;
+                                while xx < n && c.get_module(xx, yy) {
+                                    xx += 1;
+                                }
+                                if xx > a {
+                                    // Chồng nhẹ để không hở kẽ giữa các hàng.
+                                    let h = if yy + 1 < n { s + 0.4 } else { s };
+                                    self.g.fill(r(q.x + 20.0 + a as f32 * s, q.y + 20.0 + yy as f32 * s, (xx - a) as f32 * s, h), ink);
+                                }
+                                xx += 1;
+                            }
+                        }
+                        let l = r(cx - 23.0, y + 105.0, 46.0, 46.0);
+                        self.g.round(l, 11.0, WHITE);
+                        self.logo(l.inset(5.0));
+                    }
+                    None => self.g.text(t("Đang tạo mã…", "Creating code…"), q, 14.0, Wt::Normal, Al::C, C(0x64708A, 1.0)),
+                }
+                y += 276.0;
+                self.link(r(col.x, y, col.w, 32.0), t("Dùng số điện thoại", "Use phone number"), Act::LoginPhone);
+                y += 40.0;
+            }
+            Some(s) => {
+                let (msg, btn) = match &s {
+                    Step::Phone => (
+                        t("Nhập số đã đăng ký Telegram, kèm mã quốc gia.", "Enter your Telegram number with country code.").to_string(),
+                        t("Gửi mã", "Send code"),
+                    ),
+                    Step::Code => (
+                        t("Telegram vừa gửi mã cho bạn, thường là trong chính app Telegram.", "Telegram sent you a code, usually inside the Telegram app.").into(),
+                        t("Đăng nhập", "Sign in"),
+                    ),
+                    _ => (
+                        t("Tài khoản có xác minh hai bước. Nhập mật khẩu Telegram của bạn.", "Two-step verification is on. Enter your Telegram password.").into(),
+                        t("Đăng nhập", "Sign in"),
+                    ),
+                };
+                sub(self, &msg, &mut y);
+                if let Step::Password(h) = &s
+                    && !h.is_empty()
+                {
+                    self.g.text(&format!("{}: {h}", t("Gợi ý", "Hint")), r(col.x, y - 14.0, col.w, 20.0), 13.0, Wt::Normal, Al::C, th.sub);
+                    y += 14.0;
+                }
+                self.input(r(col.x, y, col.w, 44.0), Field::A);
+                let l = if self.busy { t("Đang kiểm tra…", "Checking…") } else { btn };
+                self.button(r(col.x, y + 58.0, col.w, 44.0), None, l, true, false, Act::LoginGo);
+                self.link(r(col.x, y + 116.0, col.w, 32.0), t("Quét mã QR", "Use QR code"), Act::LoginQr);
+                y += 156.0;
+            }
+        }
+        if !self.login_err.is_empty() {
+            let e = self.login_err.clone();
+            self.g.para(&e, r(col.x - 20.0, y + 4.0, col.w + 40.0, 60.0), 13.5, Wt::Normal, Al::C, th.danger);
+            if self.cfg.api_id != 0 && crate::account::Config::builtin().is_none() && matches!(self.screen, Screen::Login(_)) {
+                self.link(r(col.x, y + 48.0, col.w, 30.0), t("Sửa khoá API", "Edit API key"), Act::EditApi);
+            }
+        }
+        let en = nex_core::lang::is_english();
+        self.link(r(self.w - 120.0, self.h - 46.0, 100.0, 30.0), if en { "Tiếng Việt" } else { "English" }, Act::Lang(!en));
+    }
+
+    pub fn draw_viewer(&mut self) {
+        let Some(v) = &self.viewer else { return };
+        let (it, bmp, err, prog, zoom, pan) = (v.item.clone(), v.bmp.clone(), v.err.clone(), v.prog, v.zoom, v.pan);
+        let all = r(0.0, 0.0, self.w, self.h);
+        self.g.fill(all, C(0x07090D, 1.0));
+        self.on(all, Act::ViewerArea);
+        let area = r(70.0, 60.0, self.w - 140.0, self.h - 90.0);
+        if let Some(b) = bmp {
+            let s = unsafe { b.GetSize() };
+            let k = (area.w / s.width).min(area.h / s.height).min(1.0) * zoom;
+            let (w, h) = (s.width * k, s.height * k);
+            self.g.image(&b, r(area.x + (area.w - w) / 2.0 + pan.0, area.y + (area.h - h) / 2.0 + pan.1, w, h), 1.0);
+        } else {
+            let (cx, cy) = (self.w / 2.0, self.h / 2.0);
+            let sub = C(0xFFFFFF, 0.65);
+            if it.cat == Cat::Image {
+                self.draw_thumb(&it, r(cx - 160.0, cy - 150.0, 320.0, 240.0), 12.0, 60.0);
+                if let Some(e) = err {
+                    self.g.text(&e, r(cx - 300.0, cy + 104.0, 600.0, 26.0), 14.0, Wt::Normal, Al::C, C(0xFF8B93, 1.0));
+                    self.button(r(cx - 100.0, cy + 142.0, 200.0, 40.0), None, t("Mở bằng app khác", "Open with another app"), false, false, Act::ViewerOpen);
+                } else {
+                    let b = r(cx - 160.0, cy + 112.0, 320.0, 4.0);
+                    self.g.round(b, 2.0, C(0xFFFFFF, 0.15));
+                    self.g.round(r(b.x, b.y, (b.w * prog.0 as f32 / prog.1.max(1) as f32).max(4.0), 4.0), 2.0, self.th.accent);
+                }
+            } else {
+                self.draw_thumb(&it, r(cx - 240.0, cy - 190.0, 480.0, 270.0), 14.0, 72.0);
+                self.button(r(cx - 208.0, cy + 104.0, 200.0, 42.0), Some('\u{E768}'), t("Phát ngay", "Play now"), true, false, Act::ViewerPlay);
+                self.button(r(cx + 8.0, cy + 104.0, 200.0, 42.0), Some('\u{E8E5}'), t("Tải rồi mở", "Download and open"), false, false, Act::ViewerOpen);
+                self.g.text(
+                    t("Phát ngay mở trong trình duyệt, không cần tải hết file.", "Play now opens in your browser without downloading the whole file."),
+                    r(cx - 300.0, cy + 156.0, 600.0, 22.0),
+                    12.5,
+                    Wt::Normal,
+                    Al::C,
+                    sub,
+                );
+            }
+        }
+        self.g.fill(r(0.0, 0.0, self.w, 52.0), C(0x07090D, 0.75));
+        self.icon_btn(r(12.0, 9.0, 34.0, 34.0), '\u{E72B}', t("Đóng (Esc)", "Close (Esc)"), Act::ViewerClose, WHITE);
+        self.g.text(&it.name, r(58.0, 7.0, self.w - 330.0, 20.0), 14.0, Wt::Semi, Al::L, WHITE);
+        let s = format!("{} · {}", human(it.size), date(it.mtime));
+        self.g.text(&s, r(58.0, 27.0, self.w - 330.0, 17.0), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 0.65));
+        let star = if it.starred {
+            ('\u{E735}', t("Bỏ gắn sao", "Unstar"), Act::Star(false))
+        } else {
+            ('\u{E734}', t("Gắn sao", "Star"), Act::Star(true))
+        };
+        for (i, (g, s, a)) in [
+            ('\u{E74D}', t("Chuyển vào thùng rác", "Move to trash"), Act::Trash),
+            ('\u{E93C}', t("Thêm vào bộ sưu tập", "Add to collection"), Act::AlbumAsk),
+            star,
+            ('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)),
+            ('\u{E8E5}', t("Mở bằng app khác", "Open with another app"), Act::ViewerOpen),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.icon_btn(r(self.w - 56.0 - i as f32 * 40.0, 9.0, 34.0, 34.0), g, s, a, WHITE);
+        }
+        let y = self.h / 2.0 - 24.0;
+        self.icon_btn(r(12.0, y, 44.0, 48.0), '\u{E76B}', t("Trước", "Previous"), Act::ViewerStep(-1), WHITE);
+        self.icon_btn(r(self.w - 56.0, y, 44.0, 48.0), '\u{E76C}', t("Sau", "Next"), Act::ViewerStep(1), WHITE);
+    }
+
+    fn card(&mut self, w: f32, h: f32, title: &str) -> R {
+        let th = self.th;
+        let (w, h) = (w.min(self.w - 32.0), h.min(self.h - 32.0));
+        let q = r((self.w - w) / 2.0, (self.h - h) / 2.0, w, h);
+        self.g.shadow(q, 16.0, 26.0, 0.4);
+        self.g.round(q, 16.0, if th.dark { C(0x181D27, 1.0) } else { th.card });
+        self.g.stroke(q, 16.0, th.line, 1.0);
+        self.on(q, Act::Nothing);
+        self.g.text(title, r(q.x + 24.0, q.y + 16.0, q.w - 80.0, 32.0), 18.0, Wt::Bold, Al::L, th.text);
+        q
+    }
+    fn buttons(&mut self, q: R, yes: &str, danger: bool) {
+        let w = self.g.width(yes, 13.5, Wt::Semi) + 44.0;
+        let y = q.bottom() - 58.0;
+        self.button(r(q.right() - 24.0 - w, y, w, 38.0), None, yes, !danger, danger, Act::Ok);
+        self.button(r(q.right() - 34.0 - w - 90.0, y, 90.0, 38.0), None, t("Huỷ", "Cancel"), false, false, Act::CloseModal);
+    }
+
+    pub fn draw_modal(&mut self) {
+        let th = self.th;
+        let Some(m) = self.modal.take() else { return };
+        // `hot` cần biết hộp thoại đang mở, nên giữ chỗ trong lúc vẽ.
+        self.modal = Some(Modal::Settings);
+        match &m {
+            Modal::NewFolder | Modal::Rename(_) | Modal::NewAlbum(_) | Modal::RenameAlbum(_) => {
+                let (s, yes) = match &m {
+                    Modal::NewFolder => (t("Thư mục mới", "New folder"), t("Tạo", "Create")),
+                    Modal::NewAlbum(_) => (t("Bộ sưu tập mới", "New collection"), t("Tạo", "Create")),
+                    _ => (t("Đổi tên", "Rename"), t("Lưu", "Save")),
+                };
+                let q = self.card(420.0, 184.0, s);
+                self.input(r(q.x + 24.0, q.y + 60.0, q.w - 48.0, 42.0), Field::A);
+                self.buttons(q, yes, false);
+            }
+            Modal::Confirm { title, body, yes, .. } => {
+                let q = self.card(440.0, 196.0, title);
+                self.g.para(body, r(q.x + 24.0, q.y + 58.0, q.w - 48.0, 80.0), 14.0, Wt::Normal, Al::L, th.sub);
+                self.buttons(q, yes, true);
+            }
+            Modal::Key { create, err } => {
+                let q = self.card(460.0, if *create { 372.0 } else { 236.0 }, if *create { t("Bật mã hoá", "Turn on encryption") } else { t("Mở khoá kho", "Unlock vault") });
+                let mut y = q.y + 56.0;
+                let s = if *create {
+                    t(
+                        "Tên và nội dung file mới sẽ được mã hoá trước khi rời máy. File đã tải lên trước đó giữ nguyên. Quên mật khẩu này thì không ai lấy lại được dữ liệu, và mã hoá không tắt được.",
+                        "Names and contents of new files are encrypted before they leave this PC. Files already uploaded stay as they are. If you forget this password nobody can recover the data, and encryption cannot be turned off.",
+                    )
+                } else {
+                    t("Kho này đã được mã hoá trên máy khác.", "This vault was encrypted on another device.")
+                };
+                y += self.g.para(s, r(q.x + 24.0, y, q.w - 48.0, 110.0), 13.5, Wt::Normal, Al::L, th.sub) + 14.0;
+                self.input(r(q.x + 24.0, y, q.w - 48.0, 42.0), Field::A);
+                y += 50.0;
+                if *create {
+                    self.input(r(q.x + 24.0, y, q.w - 48.0, 42.0), Field::B);
+                    y += 48.0;
+                }
+                self.g.text(err, r(q.x + 24.0, y, q.w - 48.0, 22.0), 13.0, Wt::Normal, Al::L, th.danger);
+                let yes = if self.busy { t("Đang xử lý…", "Working…") } else if *create { t("Bật mã hoá", "Turn on") } else { t("Mở khoá", "Unlock") };
+                self.buttons(q, yes, false);
+            }
+            Modal::Move { rows, pick, .. } => {
+                let q = self.card(460.0, 500.0, t("Chuyển đến", "Move to"));
+                let area = r(q.x + 14.0, q.y + 58.0, q.w - 28.0, q.h - 130.0);
+                self.modal_scroll = self.modal_scroll.min((rows.len() as f32 * 38.0 - area.h).max(0.0));
+                self.push_clip(area);
+                let first = (self.modal_scroll / 38.0) as usize;
+                for (i, (id, name, depth)) in rows.iter().enumerate().skip(first).take((area.h / 38.0) as usize + 2) {
+                    let e = r(area.x, area.y + i as f32 * 38.0 - self.modal_scroll, area.w, 36.0);
+                    if id == pick {
+                        self.g.round(e, 8.0, th.sel);
+                    } else if self.hot(e) {
+                        self.g.round(e, 8.0, th.hover);
+                    }
+                    let x = e.x + 10.0 + (*depth as f32 * 18.0).min(200.0);
+                    self.g.icon('\u{E8D5}', r(x, e.y, 22.0, e.h), 15.0, cat_style(Cat::Folder).1);
+                    self.g.text(name, r(x + 32.0, e.y, e.right() - x - 40.0, e.h), 13.5, Wt::Normal, Al::L, th.text);
+                    self.on(e, Act::PickFolder(id.clone()));
+                }
+                self.pop_clip();
+                self.buttons(q, t("Chuyển", "Move"), false);
+            }
+            Modal::Album(_) => {
+                let q = self.card(420.0, 440.0, t("Thêm vào bộ sưu tập", "Add to collection"));
+                let area = r(q.x + 14.0, q.y + 58.0, q.w - 28.0, q.h - 130.0);
+                let list = self.albums.clone();
+                self.modal_scroll = self.modal_scroll.min((list.len() as f32 * 42.0 - area.h).max(0.0));
+                self.push_clip(area);
+                if list.is_empty() {
+                    self.g.text(t("Chưa có bộ sưu tập nào", "No collections yet"), area, 14.0, Wt::Normal, Al::C, th.sub);
+                }
+                for (i, a) in list.iter().enumerate() {
+                    let e = r(area.x, area.y + i as f32 * 42.0 - self.modal_scroll, area.w, 40.0);
+                    if self.hot(e) {
+                        self.g.round(e, 8.0, th.hover);
+                    }
+                    self.g.icon('\u{E93C}', r(e.x + 10.0, e.y, 24.0, e.h), 16.0, th.accent);
+                    self.g.text(&a.name, r(e.x + 44.0, e.y, e.w - 100.0, e.h), 14.0, Wt::Normal, Al::L, th.text);
+                    self.g.text(&a.count.to_string(), r(e.x, e.y, e.w - 12.0, e.h), 12.5, Wt::Normal, Al::R, th.sub);
+                    self.on(e, Act::PickAlbum(a.id.clone()));
+                }
+                self.pop_clip();
+                let y = q.bottom() - 58.0;
+                self.button(r(q.x + 24.0, y, 180.0, 38.0), Some('\u{E710}'), t("Bộ sưu tập mới", "New collection"), true, false, Act::NewAlbum);
+                self.button(r(q.right() - 114.0, y, 90.0, 38.0), None, t("Huỷ", "Cancel"), false, false, Act::CloseModal);
+            }
+            Modal::Info(it, path) => {
+                let q = self.card(460.0, 330.0, t("Chi tiết", "Details"));
+                let rows = [
+                    (t("Tên", "Name"), it.name.clone()),
+                    (t("Nằm trong", "Location"), path.clone()),
+                    (t("Dung lượng", "Size"), if it.is_folder() { "—".into() } else { format!("{} ({} byte)", human(it.size), it.size) }),
+                    (t("Ngày sửa", "Modified"), date(it.mtime)),
+                    (t("Ngày thêm", "Added"), date(it.created)),
+                    (t("Mã hoá", "Encrypted"), if it.enc { t("Có", "Yes") } else { t("Không", "No") }.into()),
+                ];
+                for (i, (k, v)) in rows.iter().enumerate() {
+                    let y = q.y + 60.0 + i as f32 * 32.0;
+                    self.g.text(k, r(q.x + 24.0, y, 110.0, 30.0), 13.5, Wt::Normal, Al::L, th.sub);
+                    self.g.text(v, r(q.x + 134.0, y, q.w - 158.0, 30.0), 13.5, Wt::Normal, Al::L, th.text);
+                }
+                self.button(r(q.right() - 114.0, q.bottom() - 58.0, 90.0, 38.0), None, t("Đóng", "Close"), true, false, Act::CloseModal);
+            }
+            Modal::Settings => self.settings(),
+        }
+        // Các hành động chỉ chạy khi nhả chuột, nên trả hộp thoại về là an toàn.
+        self.modal = Some(m);
+    }
+
+    fn settings(&mut self) {
+        let th = self.th;
+        let q = self.card(600.0, 620.0, t("Cài đặt", "Settings"));
+        self.icon_btn(r(q.right() - 50.0, q.y + 16.0, 32.0, 32.0), '\u{E8BB}', t("Đóng", "Close"), Act::CloseModal, th.sub);
+        let area = r(q.x, q.y + 60.0, q.w, q.h - 72.0);
+        let content = 560.0 + self.backups.len() as f32 * 44.0;
+        self.modal_scroll = self.modal_scroll.min((content - area.h).max(0.0));
+        self.push_clip(area);
+        let x = q.x + 24.0;
+        let w = q.w - 48.0;
+        let mut y = area.y - self.modal_scroll;
+        let head = |ui: &mut Ui, y: &mut f32, s: &str| {
+            ui.g.text(s, r(x, *y, w, 24.0), 12.5, Wt::Semi, Al::L, th.sub);
+            *y += 30.0;
+        };
+        head(self, &mut y, t("Giao diện", "Appearance"));
+        let cur = self.cfg.theme;
+        self.choice(x, y, &[(t("Theo Windows", "Match Windows"), cur == 0, Act::Theme(0)), (t("Sáng", "Light"), cur == 1, Act::Theme(1)), (t("Tối", "Dark"), cur == 2, Act::Theme(2))]);
+        let en = nex_core::lang::is_english();
+        self.choice(x + 340.0, y, &[("Tiếng Việt", !en, Act::Lang(false)), ("English", en, Act::Lang(true))]);
+        y += 58.0;
+
+        head(self, &mut y, t("Thư mục tự sao lưu", "Automatic backup"));
+        self.g.para(
+            t(
+                "File mới và file đã sửa được tải lên mỗi 5 phút khi NexDrive đang mở. Xoá file trên máy không xoá bản trên Telegram.",
+                "New and changed files are uploaded every 5 minutes while NexDrive is open. Deleting a file here does not delete the Telegram copy.",
+            ),
+            r(x, y, w, 40.0),
+            13.0,
+            Wt::Normal,
+            Al::L,
+            th.sub,
+        );
+        y += 46.0;
+        for b in self.backups.clone() {
+            let e = r(x, y, w, 38.0);
+            self.g.round(e, 9.0, th.hover);
+            self.g.icon('\u{E8D5}', r(e.x + 8.0, e.y, 24.0, e.h), 15.0, cat_style(Cat::Folder).1);
+            self.g.text(&b.path, r(e.x + 42.0, e.y, e.w - 190.0, e.h), 13.5, Wt::Normal, Al::L, th.text);
+            let s = if b.last > 0 { date(b.last) } else { "—".into() };
+            self.g.text(&s, r(e.right() - 150.0, e.y, 104.0, e.h), 12.0, Wt::Normal, Al::R, th.sub);
+            self.icon_btn(r(e.right() - 36.0, e.y + 4.0, 30.0, 30.0), '\u{E711}', t("Ngừng sao lưu thư mục này", "Stop backing up"), Act::BackupDel(b.id), th.sub);
+            y += 44.0;
+        }
+        self.button(r(x, y, 170.0, 36.0), Some('\u{E710}'), t("Thêm thư mục", "Add folder"), false, false, Act::BackupAdd);
+        if !self.backups.is_empty() {
+            self.button(r(x + 180.0, y, 150.0, 36.0), Some('\u{E72C}'), t("Quét ngay", "Scan now"), false, false, Act::BackupNow);
+        }
+        y += 58.0;
+
+        head(self, &mut y, t("Mã hoá đầu cuối", "End-to-end encryption"));
+        if self.encrypted {
+            self.g.icon('\u{E72E}', r(x, y, 22.0, 24.0), 14.0, th.ok);
+            self.g.text(t("Đang bật cho mọi file mới", "On for every new file"), r(x + 30.0, y, w, 24.0), 13.5, Wt::Normal, Al::L, th.text);
+            y += 44.0;
+        } else {
+            self.g.text(
+                t("Đang tắt. Telegram đọc được tên và nội dung file của bạn.", "Off. Telegram can see your file names and contents."),
+                r(x, y, w - 160.0, 36.0),
+                13.5,
+                Wt::Normal,
+                Al::L,
+                th.text,
+            );
+            self.button(r(x + w - 140.0, y, 140.0, 36.0), Some('\u{E72E}'), t("Bật mã hoá", "Turn on"), false, false, Act::KeyAsk);
+            y += 58.0;
+        }
+
+        head(self, &mut y, t("Tài khoản và dữ liệu", "Account and data"));
+        let acc = self.acc.as_ref().map_or(String::new(), |a| {
+            let mut s = a.name.clone();
+            if a.phone.len() > 5 {
+                s += &format!(" · +{}•••{}", &a.phone[..2], &a.phone[a.phone.len() - 3..]);
+            }
+            s
+        });
+        self.g.text(&acc, r(x, y, w, 24.0), 13.5, Wt::Normal, Al::L, th.text);
+        y += 34.0;
+        self.button(r(x, y, 230.0, 36.0), Some('\u{E777}'), t("Dựng lại từ Telegram", "Rebuild from Telegram"), false, false, Act::Rebuild);
+        self.button(r(x + 240.0, y, 140.0, 36.0), Some('\u{F3B1}'), t("Đăng xuất", "Sign out"), false, false, Act::LogoutAsk);
+        y += 54.0;
+        self.g.para(
+            &format!(
+                "NexDrive {} · {}",
+                env!("CARGO_PKG_VERSION"),
+                t(
+                    "Ứng dụng độc lập dùng Telegram API, không thuộc Telegram. Hãy giữ thêm một bản sao của dữ liệu quan trọng ở nơi khác.",
+                    "Independent app using the Telegram API, not affiliated with Telegram. Keep another copy of anything important.",
+                )
+            ),
+            r(x, y, w, 50.0),
+            12.0,
+            Wt::Normal,
+            Al::L,
+            th.sub,
+        );
+        self.pop_clip();
+    }
+
+    fn choice(&mut self, x: f32, y: f32, opts: &[(&str, bool, Act)]) {
+        let th = self.th;
+        let ws: Vec<f32> = opts.iter().map(|o| self.g.width(o.0, 13.0, Wt::Semi) + 26.0).collect();
+        let all = r(x, y, ws.iter().sum::<f32>() + 6.0, 36.0);
+        self.g.round(all, 9.0, th.hover);
+        let mut x = x + 3.0;
+        for ((s, on, a), w) in opts.iter().zip(ws) {
+            let q = r(x, y + 3.0, w, 30.0);
+            if *on {
+                self.g.round(q, 7.0, if th.dark { C(0x323B4D, 1.0) } else { WHITE });
+                self.g.stroke(q, 7.0, th.line, 1.0);
+            }
+            self.g.text(s, q, 13.0, if *on { Wt::Semi } else { Wt::Normal }, Al::C, if *on { th.text } else { th.sub });
+            self.on(q, a.clone());
+            x += w;
+        }
+    }
+}

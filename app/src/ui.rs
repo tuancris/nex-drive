@@ -1,0 +1,2475 @@
+//! Trạng thái và màn hình chính. Giao diện vẽ lại từ đầu mỗi khung; vùng bấm được ghi lúc vẽ.
+use crate::account::{self, Config, Msg, Post};
+use crate::edit::Edit;
+use crate::gfx::*;
+use crate::theme::{self, Theme, cat_style};
+use crate::win;
+use nex_core::lang::t;
+use nex_core::*;
+use nex_telegram::{Account, LoginIn, LoginOut};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::UnboundedSender;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+
+pub const TB: f32 = 46.0;
+pub const SW: f32 = 240.0;
+const BAR: f32 = 54.0;
+const LINE: f32 = 44.0;
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Act {
+    Nothing,
+    Min,
+    Max,
+    Close,
+    Nav(View),
+    Back,
+    Item(usize),
+    Check(usize),
+    Blank,
+    Scroll,
+    Focus(Field),
+    ClearSearch,
+    SortMenu,
+    Sort(SortBy),
+    Grid,
+    NewMenu,
+    UploadFiles,
+    UploadFolder,
+    NewFolder,
+    Open,
+    Download(bool),
+    Star(bool),
+    Trash,
+    Restore,
+    PurgeAsk,
+    Purge,
+    EmptyAsk,
+    Empty,
+    Rename,
+    MoveAsk,
+    AlbumAsk,
+    AlbumOut,
+    Info,
+    Unselect,
+    NewAlbum,
+    AlbumMenu(Id),
+    AlbumRename(Id),
+    AlbumDel(Id),
+    Panel,
+    Pause(Option<i64>),
+    Resume(Option<i64>),
+    Cancel(i64),
+    ClearDone,
+    Settings,
+    Theme(u8),
+    Lang(bool),
+    BackupAdd,
+    BackupDel(i64),
+    BackupNow,
+    Rebuild,
+    KeyAsk,
+    LogoutAsk,
+    Logout,
+    Sync,
+    CloseModal,
+    Ok,
+    PickFolder(Id),
+    PickAlbum(Id),
+    CloseMenu,
+    ViewerClose,
+    ViewerStep(i32),
+    ViewerOpen,
+    ViewerPlay,
+    ViewerArea,
+    LoginPhone,
+    LoginQr,
+    LoginGo,
+    Setup,
+    EditApi,
+    Demo,
+    Web(&'static str),
+    Undo(Vec<Op>),
+    Reveal(PathBuf),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Field {
+    None,
+    Search,
+    A,
+    B,
+}
+
+pub enum Screen {
+    Boot(String),
+    Setup,
+    Login(Step),
+    Main,
+}
+#[derive(Clone, PartialEq)]
+pub enum Step {
+    Qr(Option<String>),
+    Phone,
+    Code,
+    Password(String),
+}
+
+pub enum Modal {
+    NewFolder,
+    Rename(Id),
+    NewAlbum(Vec<Id>),
+    RenameAlbum(Id),
+    Confirm { title: String, body: String, yes: String, act: Act },
+    Move { ids: Vec<Id>, rows: Vec<(Id, String, usize)>, pick: Id },
+    Album(Vec<Id>),
+    Key { create: bool, err: String },
+    Settings,
+    Info(Item, String),
+}
+
+pub struct MenuItem {
+    pub icon: char,
+    pub label: String,
+    pub act: Act,
+    pub danger: bool,
+}
+pub struct Menu {
+    pub x: f32,
+    pub y: f32,
+    pub items: Vec<Option<MenuItem>>,
+}
+pub fn mi(icon: char, label: &str, act: Act) -> Option<MenuItem> {
+    Some(MenuItem { icon, label: label.into(), act, danger: false })
+}
+pub fn md(icon: char, label: &str, act: Act) -> Option<MenuItem> {
+    Some(MenuItem { icon, label: label.into(), act, danger: true })
+}
+
+pub struct Viewer {
+    pub item: Item,
+    pub bmp: Option<ID2D1Bitmap>,
+    pub err: Option<String>,
+    pub prog: (u64, u64),
+    pub zoom: f32,
+    pub pan: (f32, f32),
+}
+
+struct Toast {
+    ok: bool,
+    text: String,
+    until: Instant,
+    act: Option<(String, Act)>,
+}
+
+pub enum Thumb {
+    Wait,
+    No,
+    Yes(ID2D1Bitmap),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Line,
+    Chip,
+    Card,
+    Photo,
+}
+enum RowK {
+    Head(String),
+    Cells { a: usize, b: usize, cols: usize, k: Kind },
+}
+struct Row {
+    y: f32,
+    h: f32,
+    k: RowK,
+}
+
+#[derive(Clone, PartialEq)]
+enum Drag {
+    None,
+    /// Đã nhấn, chưa rõ là bấm hay kéo.
+    Press { act: Act, was_sel: bool },
+    Items,
+    Band { x: f32, y: f32 },
+    Bar { grab: f32 },
+    Pan { px: f32, py: f32 },
+    Text(Field),
+}
+
+struct Hit {
+    q: R,
+    act: Act,
+}
+
+pub struct Ui {
+    pub hwnd: HWND,
+    pub g: Gfx,
+    pub th: Theme,
+    pub cfg: Config,
+    pub rt: Handle,
+    pub post: Post,
+    pub screen: Screen,
+    pub login: Option<UnboundedSender<LoginIn>>,
+    pub login_err: String,
+    pub busy: bool,
+    pub engine: Option<Engine>,
+    pub acc: Option<Account>,
+    pub demo: bool,
+    leaving: bool,
+    pub start_files: Vec<PathBuf>,
+
+    pub view: View,
+    back: Vec<(View, f32)>,
+    pub items: Arc<Vec<Item>>,
+    crumbs: Vec<(Id, String)>,
+    seq: u64,
+    sort: SortBy,
+    desc: bool,
+    pub sel: HashSet<Id>,
+    cur: Option<usize>,
+    anchor: usize,
+    rows: Vec<Row>,
+    rows_key: (usize, u32, bool, u64),
+    scroll: f32,
+    scroll_to: f32,
+    height: f32,
+    side_scroll: f32,
+    pub albums: Vec<Album>,
+    pub stats: Stats,
+    pub backups: Vec<Backup>,
+    pub encrypted: bool,
+    key_missing: bool,
+    pub transfers: TransferList,
+    panel: bool,
+    panel_scroll: f32,
+    sync: (bool, Option<String>),
+
+    pub modal: Option<Modal>,
+    pub modal_scroll: f32,
+    pub menu: Option<Menu>,
+    pub viewer: Option<Viewer>,
+    opening: Option<(Id, String, u64, u64)>,
+    toasts: Vec<Toast>,
+    pub search: Edit,
+    pub fa: Edit,
+    pub fb: Edit,
+    pub focus: Field,
+    blink: Instant,
+
+    thumbs: HashMap<Id, (Thumb, u64)>,
+    frame: u64,
+    epoch: u32,
+
+    pub w: f32,
+    pub h: f32,
+    pub m: (f32, f32),
+    down: (f32, f32),
+    drag: Drag,
+    pub shell_drop: bool,
+    hits: Vec<Hit>,
+    level: u8,
+    clip: Option<R>,
+    tip: Option<(R, String)>,
+    tip_at: (R, Instant),
+    pub anim: bool,
+}
+
+impl Ui {
+    pub fn new(hwnd: HWND, dpi: f32, rt: Handle, demo: bool, start_files: Vec<PathBuf>) -> windows::core::Result<Self> {
+        let mut cfg = Config::load();
+        cfg.wipe();
+        nex_core::lang::set_english(cfg.english);
+        let mut search = Edit::new("");
+        search.icon = Some('\u{E721}');
+        let mut ui = Ui {
+            g: Gfx::new(hwnd, dpi)?,
+            hwnd,
+            th: theme::DARK,
+            rt,
+            post: Post::new(hwnd),
+            screen: Screen::Boot(String::new()),
+            login: None,
+            login_err: String::new(),
+            busy: false,
+            engine: None,
+            acc: None,
+            demo,
+            leaving: false,
+            start_files,
+            view: View::Folder(String::new()),
+            back: vec![],
+            items: Default::default(),
+            crumbs: vec![],
+            seq: 0,
+            sort: SortBy::Name,
+            desc: false,
+            sel: HashSet::new(),
+            cur: None,
+            anchor: 0,
+            rows: vec![],
+            rows_key: (0, 0, false, 0),
+            scroll: 0.0,
+            scroll_to: 0.0,
+            height: 0.0,
+            side_scroll: 0.0,
+            albums: vec![],
+            stats: Stats::default(),
+            backups: vec![],
+            encrypted: false,
+            key_missing: false,
+            transfers: TransferList::default(),
+            panel: false,
+            panel_scroll: 0.0,
+            sync: (false, None),
+            modal: None,
+            modal_scroll: 0.0,
+            menu: None,
+            viewer: None,
+            opening: None,
+            toasts: vec![],
+            search,
+            fa: Edit::default(),
+            fb: Edit::default(),
+            focus: Field::None,
+            blink: Instant::now(),
+            thumbs: HashMap::new(),
+            frame: 0,
+            epoch: 0,
+            w: 0.0,
+            h: 0.0,
+            m: (-1.0, -1.0),
+            down: (0.0, 0.0),
+            drag: Drag::None,
+            shell_drop: false,
+            hits: vec![],
+            level: 0,
+            clip: None,
+            tip: None,
+            tip_at: (R::default(), Instant::now()),
+            anim: false,
+            cfg,
+        };
+        ui.retheme();
+        ui.connect();
+        Ok(ui)
+    }
+
+    pub fn retheme(&mut self) {
+        let dark = match self.cfg.theme {
+            0 => win::system_dark(),
+            v => v == 2,
+        };
+        self.th = if dark { theme::DARK } else { theme::LIGHT };
+        win::dark_frame(self.hwnd, dark);
+    }
+
+    pub fn connect(&mut self) {
+        self.login = None;
+        self.login_err.clear();
+        self.busy = false;
+        if self.demo {
+            self.screen = Screen::Boot(String::new());
+            account::start_demo(&self.rt, self.post.clone());
+        } else if self.cfg.creds().is_some() {
+            self.screen = Screen::Boot(t("Đang kết nối Telegram…", "Connecting to Telegram…").into());
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            self.login = Some(tx);
+            account::start_telegram(&self.rt, self.post.clone(), self.cfg.clone(), rx);
+        } else {
+            self.fa = Edit::new("api_id");
+            self.fb = Edit::new("api_hash");
+            self.screen = Screen::Setup;
+        }
+    }
+
+    pub fn send(&self, c: Cmd) {
+        if let Some(e) = &self.engine {
+            e.send(c)
+        }
+    }
+    fn ops(&self, o: Vec<Op>) {
+        self.send(Cmd::Do(o))
+    }
+    pub fn toast(&mut self, ok: bool, text: &str, act: Option<(String, Act)>) {
+        let secs = if act.is_some() { 8 } else { 4 };
+        self.toasts.retain(|x| x.text != text);
+        self.toasts.push(Toast { ok, text: text.into(), until: Instant::now() + Duration::from_secs(secs), act });
+        if self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+    }
+
+    // ---- sự kiện từ lõi ----
+
+    pub fn pump(&mut self) {
+        for m in self.post.take() {
+            match m {
+                Msg::Connecting => self.screen = Screen::Boot(t("Đang chuẩn bị kho của bạn…", "Preparing your vault…").into()),
+                Msg::Failed(e) => {
+                    self.busy = false;
+                    self.screen = Screen::Boot(e)
+                }
+                Msg::Login(o) => self.on_login(o),
+                Msg::Ready(e, a) => {
+                    self.engine = Some(e);
+                    self.acc = Some(a);
+                    if !self.demo {
+                        self.cfg = Config::load();
+                    }
+                    self.screen = Screen::Main;
+                    self.focus = Field::None;
+                    self.reload();
+                    let f = std::mem::take(&mut self.start_files);
+                    if !f.is_empty() {
+                        self.send(Cmd::Upload { paths: f, parent: String::new() });
+                    }
+                }
+                Msg::Thumb(id, p) => {
+                    let t = p.and_then(|p| self.g.bitmap(&p)).map_or(Thumb::No, Thumb::Yes);
+                    self.thumbs.insert(id, (t, self.frame));
+                }
+                Msg::Preview(id, p) => {
+                    if let Some(v) = self.viewer.as_mut().filter(|v| v.item.id == id) {
+                        match p {
+                            Ok(p) => v.bmp = self.g.bitmap(&p),
+                            Err(e) => v.err = Some(e),
+                        }
+                    }
+                }
+                Msg::Core(e) => self.on_core(e),
+            }
+        }
+        win::redraw(self.hwnd);
+    }
+
+    pub fn pump_if_any(&mut self) {
+        if self.post.any() {
+            self.pump();
+        }
+    }
+
+    fn on_login(&mut self, o: LoginOut) {
+        self.busy = false;
+        match o {
+            LoginOut::Qr(u) => {
+                if !matches!(self.screen, Screen::Login(ref s) if !matches!(s, Step::Qr(_))) {
+                    self.login_err.clear();
+                    self.screen = Screen::Login(Step::Qr(Some(u)));
+                }
+            }
+            LoginOut::NeedCode => {
+                self.login_err.clear();
+                self.fa = Edit::new(t("Mã đăng nhập", "Login code"));
+                self.focus = Field::A;
+                self.screen = Screen::Login(Step::Code);
+            }
+            LoginOut::NeedPassword(hint) => {
+                self.login_err.clear();
+                self.fa = Edit::new(t("Mật khẩu", "Password")).secret();
+                self.focus = Field::A;
+                self.screen = Screen::Login(Step::Password(hint));
+            }
+            LoginOut::Error(e) => {
+                if matches!(self.screen, Screen::Boot(_)) {
+                    self.screen = Screen::Login(Step::Qr(None));
+                }
+                self.login_err = e
+            }
+        }
+    }
+
+    fn on_core(&mut self, e: Event) {
+        match e {
+            Event::List { seq, items, crumbs } => {
+                if seq == self.seq {
+                    let cur = self.cur.and_then(|i| self.items.get(i)).map(|i| i.id.clone());
+                    self.items = items;
+                    self.crumbs = crumbs;
+                    let live: HashSet<&Id> = self.items.iter().map(|i| &i.id).collect();
+                    self.sel.retain(|s| live.contains(s));
+                    self.cur = cur.and_then(|c| self.items.iter().position(|i| i.id == c));
+                    self.rows_key.0 = 0;
+                }
+            }
+            Event::Changed => self.reload(),
+            Event::Side { albums, stats, backups, encrypted } => {
+                self.albums = albums;
+                self.stats = stats;
+                self.backups = backups;
+                self.encrypted = encrypted;
+            }
+            Event::Transfers(l) => {
+                let was = self.transfers.active + self.transfers.queued;
+                if was == 0 && l.active + l.queued > 0 {
+                    self.panel = true;
+                }
+                if was > 0 && l.active + l.queued == 0 && l.failed + l.paused == 0 {
+                    self.panel = false;
+                    self.toast(true, t("Đã truyền xong mọi file", "All transfers finished"), None);
+                }
+                self.transfers = l;
+            }
+            Event::Folders(f) => {
+                if let Some(Modal::Move { ids, rows, .. }) = &mut self.modal {
+                    // Không cho chuyển thư mục vào chính nó hay con của nó.
+                    let ids: HashSet<&Id> = ids.iter().collect();
+                    let mut kids: HashMap<&str, Vec<&Item>> = HashMap::new();
+                    let known: HashSet<&str> = f.iter().map(|i| i.id.as_str()).collect();
+                    for i in &f {
+                        let p = if known.contains(i.parent.as_str()) { i.parent.as_str() } else { "" };
+                        kids.entry(p).or_default().push(i);
+                    }
+                    let mut out = vec![(String::new(), t("Tất cả file", "All files").to_string(), 0)];
+                    let mut st: Vec<(&Item, usize)> = kids.get("").into_iter().flatten().rev().map(|i| (*i, 1)).collect();
+                    while let Some((i, d)) = st.pop() {
+                        if ids.contains(&i.id) || d > 64 {
+                            continue;
+                        }
+                        out.push((i.id.clone(), i.name.clone(), d));
+                        st.extend(kids.get(i.id.as_str()).into_iter().flatten().rev().map(|k| (*k, d + 1)));
+                    }
+                    *rows = out;
+                }
+            }
+            Event::Ready { id, path, .. } => {
+                self.opening = None;
+                match path {
+                    Ok(p) => win::open_file(self.hwnd, &p),
+                    Err(e) => {
+                        let _ = id;
+                        self.toast(false, &e, None)
+                    }
+                }
+            }
+            Event::Progress { id, done, total } => {
+                if let Some(v) = self.viewer.as_mut().filter(|v| v.item.id == id) {
+                    v.prog = (done, total);
+                }
+                if let Some(o) = self.opening.as_mut().filter(|o| o.0 == id) {
+                    (o.2, o.3) = (done, total);
+                }
+            }
+            Event::StreamUrl(u) => win::shell_open(self.hwnd, &u),
+            Event::Sync { busy, error } => self.sync = (busy, error.or(if busy { self.sync.1.take() } else { None })),
+            Event::NeedKey(wrong) => {
+                let first = !self.key_missing;
+                self.key_missing = true;
+                self.sync = (false, Some(t("Kho đang khoá", "Vault locked").into()));
+                if first || wrong {
+                    self.ask_key(false);
+                    if let Some(Modal::Key { err, .. }) = self.modal.as_mut().filter(|_| wrong) {
+                        *err = t("Mật khẩu không đúng", "Wrong password").into();
+                    }
+                }
+            }
+            Event::KeyReady => {
+                self.key_missing = false;
+                self.busy = false;
+                if matches!(self.modal, Some(Modal::Key { .. })) {
+                    self.modal = None;
+                }
+            }
+            Event::Toast { ok, text } => {
+                self.busy = false;
+                self.toast(ok, &text, None)
+            }
+            Event::LoggedOut => {
+                let id = self.cfg.account.take().map(|a| a.id);
+                if self.leaving {
+                    self.cfg.wipe.extend(id);
+                } else {
+                    let _ = std::fs::remove_file(account::root().join("telegram.session"));
+                }
+                self.leaving = false;
+                self.cfg.save();
+                self.engine = None;
+                self.acc = None;
+                self.demo = false;
+                self.items = Default::default();
+                self.sel.clear();
+                self.thumbs.clear();
+                self.back.clear();
+                self.view = View::Folder(String::new());
+                self.viewer = None;
+                self.modal = None;
+                self.cfg.wipe();
+                self.connect();
+            }
+            Event::Thumb { .. } => {}
+        }
+    }
+
+    fn ask_key(&mut self, create: bool) {
+        self.fa = Edit::new(t("Mật khẩu kho", "Vault password")).secret();
+        self.fb = Edit::new(t("Nhập lại mật khẩu", "Repeat password")).secret();
+        self.focus = Field::A;
+        self.modal = Some(Modal::Key { create, err: String::new() });
+    }
+
+    pub fn reload(&mut self) {
+        self.seq += 1;
+        self.send(Cmd::List { seq: self.seq, view: self.view.clone(), sort: self.sort, desc: self.desc });
+    }
+
+    fn go(&mut self, v: View) {
+        if v == self.view {
+            return;
+        }
+        if !matches!(self.view, View::Search(_)) {
+            self.back.push((self.view.clone(), self.scroll));
+        }
+        if !matches!(v, View::Search(_)) {
+            self.search.set("");
+        }
+        self.set_view(v, 0.0);
+    }
+    fn set_view(&mut self, v: View, y: f32) {
+        self.view = v;
+        self.sel.clear();
+        self.cur = None;
+        self.anchor = 0;
+        self.items = Default::default();
+        self.crumbs.clear();
+        (self.scroll, self.scroll_to) = (y, y);
+        self.reload();
+    }
+    fn searched(&mut self) {
+        let q = self.search.get();
+        if q.trim().is_empty() {
+            if matches!(self.view, View::Search(_)) {
+                let (v, y) = self.back.pop().unwrap_or((View::Folder(String::new()), 0.0));
+                self.set_view(v, y);
+            }
+        } else {
+            self.go(View::Search(q));
+        }
+    }
+    /// Thư mục đang xem, hoặc gốc nếu đang ở chế độ xem khác.
+    pub fn here(&self) -> Id {
+        if let View::Folder(f) = &self.view { f.clone() } else { String::new() }
+    }
+
+    pub fn targets(&self) -> Vec<Id> {
+        if let Some(v) = &self.viewer {
+            return vec![v.item.id.clone()];
+        }
+        self.items.iter().filter(|i| self.sel.contains(&i.id)).map(|i| i.id.clone()).collect()
+    }
+
+    // ---- hành động ----
+
+    pub fn act(&mut self, a: Act) {
+        if !matches!(a, Act::Focus(_) | Act::Nothing) && self.menu.is_some() {
+            self.menu = None;
+        }
+        let ids = self.targets();
+        match a {
+            Act::Nothing | Act::Scroll | Act::Item(_) | Act::Blank | Act::ViewerArea | Act::CloseMenu => {}
+            Act::Min => win::show(self.hwnd, win::Show::Min),
+            Act::Max => win::show(self.hwnd, win::Show::Toggle),
+            Act::Close => win::close(self.hwnd),
+            Act::Nav(v) => self.go(v),
+            Act::Back => {
+                if let Some((v, y)) = self.back.pop() {
+                    self.search.set("");
+                    self.set_view(v, y);
+                }
+            }
+            Act::Check(i) => {
+                if let Some(it) = self.items.get(i)
+                    && !self.sel.remove(&it.id)
+                {
+                    self.sel.insert(it.id.clone());
+                }
+                self.cur = Some(i);
+                self.anchor = i;
+            }
+            Act::Focus(f) => {
+                self.focus = f;
+                self.blink = Instant::now();
+            }
+            Act::ClearSearch => {
+                self.search.set("");
+                self.searched();
+            }
+            Act::SortMenu => {
+                let mk = |s: SortBy, l: &str| mi(if self.sort == s { '\u{E73E}' } else { ' ' }, l, Act::Sort(s));
+                let items = vec![
+                    mk(SortBy::Name, t("Tên", "Name")),
+                    mk(SortBy::Date, t("Ngày sửa", "Date modified")),
+                    mk(SortBy::Size, t("Dung lượng", "Size")),
+                    mk(SortBy::Kind, t("Loại", "Type")),
+                ];
+                self.menu = Some(Menu { x: self.w - 260.0, y: TB + BAR - 6.0, items });
+            }
+            Act::Sort(s) => {
+                self.desc = if self.sort == s { !self.desc } else { matches!(s, SortBy::Date | SortBy::Size) };
+                self.sort = s;
+                self.reload();
+            }
+            Act::Grid => {
+                self.cfg.list = !self.cfg.list;
+                self.cfg.save();
+            }
+            Act::NewMenu => {
+                self.menu = Some(Menu {
+                    x: 14.0,
+                    y: TB + 56.0,
+                    items: vec![
+                        mi('\u{E898}', t("Tải file lên", "Upload files"), Act::UploadFiles),
+                        mi('\u{E8B7}', t("Tải thư mục lên", "Upload folder"), Act::UploadFolder),
+                        None,
+                        mi('\u{E8F4}', t("Thư mục mới", "New folder"), Act::NewFolder),
+                        mi('\u{E93C}', t("Bộ sưu tập mới", "New collection"), Act::NewAlbum),
+                    ],
+                })
+            }
+            Act::UploadFiles => {
+                let p = win::pick(self.hwnd, false);
+                self.upload(p, self.here());
+            }
+            Act::UploadFolder => {
+                let p = win::pick(self.hwnd, true);
+                self.upload(p, self.here());
+            }
+            Act::NewFolder => self.prompt(Modal::NewFolder, t("Tên thư mục", "Folder name"), ""),
+            Act::NewAlbum => {
+                let ids = if let Some(Modal::Album(v)) = self.modal.take() { v } else { vec![] };
+                self.prompt(Modal::NewAlbum(ids), t("Tên bộ sưu tập", "Collection name"), "")
+            }
+            Act::AlbumRename(id) => {
+                let n = self.albums.iter().find(|a| a.id == id).map_or(String::new(), |a| a.name.clone());
+                self.prompt(Modal::RenameAlbum(id), t("Tên bộ sưu tập", "Collection name"), &n)
+            }
+            Act::AlbumDel(id) => {
+                if self.view == View::Album(id.clone()) {
+                    self.go(View::Folder(String::new()));
+                }
+                self.ops(vec![Op::AlbumDel { id }]);
+                self.modal = None;
+            }
+            Act::AlbumMenu(id) => {
+                let name = self.albums.iter().find(|a| a.id == id).map_or(String::new(), |a| a.name.clone());
+                self.menu = Some(Menu {
+                    x: self.m.0,
+                    y: self.m.1,
+                    items: vec![
+                        mi('\u{E8AC}', t("Đổi tên", "Rename"), Act::AlbumRename(id.clone())),
+                        md('\u{E74D}', &format!("{} “{name}”", t("Xoá bộ sưu tập", "Delete collection")), Act::AlbumDel(id)),
+                    ],
+                })
+            }
+            Act::Open => {
+                if let Some(i) = ids.first().and_then(|id| self.items.iter().position(|x| &x.id == id)) {
+                    self.open(i)
+                }
+            }
+            Act::Download(ask) => {
+                let dir = if ask { win::pick(self.hwnd, true).pop() } else { win::downloads() };
+                if let Some(dir) = dir.filter(|_| !ids.is_empty()) {
+                    let l = t("Mở thư mục", "Open folder").to_string();
+                    self.toast(true, t("Đã thêm vào hàng tải xuống", "Added to downloads"), Some((l, Act::Reveal(dir.clone()))));
+                    self.send(Cmd::Download { ids, dir });
+                }
+            }
+            Act::Reveal(p) => win::shell_open(self.hwnd, &p.to_string_lossy()),
+            Act::Star(on) => {
+                if let Some(v) = &mut self.viewer {
+                    v.item.starred = on;
+                }
+                if !ids.is_empty() {
+                    self.ops(vec![Op::Star { ids, on }])
+                }
+            }
+            Act::Trash => {
+                if !ids.is_empty() && self.view != View::Trash {
+                    self.viewer = None;
+                    let n = ids.len();
+                    self.ops(vec![Op::Trash { ids: ids.clone(), ts: now() }]);
+                    let s = format!("{} {n} {}", t("Đã chuyển", "Moved"), t("mục vào thùng rác", "item(s) to trash"));
+                    self.toast(true, &s, Some((t("Hoàn tác", "Undo").into(), Act::Undo(vec![Op::Trash { ids, ts: 0 }]))));
+                }
+            }
+            Act::Undo(o) => {
+                self.toasts.clear();
+                self.ops(o)
+            }
+            Act::Restore => self.ops(vec![Op::Trash { ids, ts: 0 }]),
+            Act::PurgeAsk => {
+                if !ids.is_empty() {
+                    let n = ids.len();
+                    self.confirm(
+                        t("Xoá vĩnh viễn?", "Delete forever?"),
+                        &format!("{n} {}", t("mục sẽ bị xoá khỏi Telegram và không lấy lại được.", "item(s) will be removed from Telegram for good.")),
+                        t("Xoá vĩnh viễn", "Delete forever"),
+                        Act::Purge,
+                    )
+                }
+            }
+            Act::Purge => {
+                self.modal = None;
+                self.ops(vec![Op::Purge { ids }])
+            }
+            Act::EmptyAsk => self.confirm(
+                t("Dọn sạch thùng rác?", "Empty trash?"),
+                t("Mọi thứ trong thùng rác sẽ bị xoá khỏi Telegram và không lấy lại được.", "Everything in the trash will be removed from Telegram for good."),
+                t("Dọn sạch", "Empty trash"),
+                Act::Empty,
+            ),
+            Act::Empty => {
+                self.modal = None;
+                self.send(Cmd::EmptyTrash)
+            }
+            Act::Rename => {
+                if let [id] = &ids[..]
+                    && let Some(it) = self.items.iter().find(|i| &i.id == id).cloned()
+                {
+                    self.prompt(Modal::Rename(it.id), t("Tên mới", "New name"), &it.name);
+                    if it.cat != Cat::Folder {
+                        self.fa.select_stem();
+                    }
+                }
+            }
+            Act::MoveAsk => {
+                if !ids.is_empty() {
+                    self.modal_scroll = 0.0;
+                    self.modal = Some(Modal::Move { ids, rows: vec![], pick: String::new() });
+                    self.send(Cmd::Folders);
+                }
+            }
+            Act::PickFolder(id) => {
+                if let Some(Modal::Move { pick, .. }) = &mut self.modal {
+                    *pick = id;
+                }
+            }
+            Act::AlbumAsk => {
+                if !ids.is_empty() {
+                    self.modal_scroll = 0.0;
+                    self.modal = Some(Modal::Album(ids));
+                }
+            }
+            Act::PickAlbum(id) => {
+                if let Some(Modal::Album(ids)) = self.modal.take() {
+                    self.ops(vec![Op::AlbumItems { id, ids, on: true }]);
+                    self.toast(true, t("Đã thêm vào bộ sưu tập", "Added to collection"), None);
+                }
+            }
+            Act::AlbumOut => {
+                if let View::Album(id) = self.view.clone() {
+                    self.ops(vec![Op::AlbumItems { id, ids, on: false }])
+                }
+            }
+            Act::Info => {
+                if let Some(it) = ids.first().and_then(|id| self.items.iter().find(|i| &i.id == id)).cloned() {
+                    let e = self.engine.as_ref().map(|e| e.inner.store.crumbs(&it.parent).unwrap_or_default()).unwrap_or_default();
+                    let mut p = vec![t("Tất cả file", "All files").to_string()];
+                    p.extend(e.into_iter().map(|c| c.1));
+                    self.modal = Some(Modal::Info(it, p.join(" › ")));
+                }
+            }
+            Act::Unselect => self.sel.clear(),
+            Act::Panel => self.panel = !self.panel,
+            Act::Pause(i) => self.send(Cmd::Pause(i)),
+            Act::Resume(i) => self.send(Cmd::Resume(i)),
+            Act::Cancel(i) => self.send(Cmd::Cancel(i)),
+            Act::ClearDone => self.send(Cmd::ClearDone),
+            Act::Settings => {
+                self.modal_scroll = 0.0;
+                self.modal = Some(Modal::Settings)
+            }
+            Act::Theme(v) => {
+                self.cfg.theme = v;
+                self.cfg.save();
+                self.retheme();
+            }
+            Act::Lang(en) => {
+                self.cfg.english = en;
+                self.cfg.save();
+                nex_core::lang::set_english(en);
+                self.rows_key.0 = 0;
+            }
+            Act::BackupAdd => {
+                if let Some(p) = win::pick(self.hwnd, true).pop() {
+                    self.send(Cmd::BackupAdd(p));
+                }
+            }
+            Act::BackupDel(i) => self.send(Cmd::BackupDel(i)),
+            Act::BackupNow => {
+                self.send(Cmd::BackupNow);
+                self.toast(true, t("Đang quét thư mục sao lưu", "Scanning backup folders"), None);
+            }
+            Act::Rebuild => {
+                self.modal = None;
+                self.send(Cmd::Rebuild);
+                self.toast(true, t("Đang đọc lại từ Telegram…", "Reading back from Telegram…"), None);
+            }
+            Act::KeyAsk => self.ask_key(!self.encrypted),
+            Act::LogoutAsk => self.confirm(
+                t("Đăng xuất?", "Sign out?"),
+                t(
+                    "File vẫn nằm trên Telegram. Dữ liệu trên máy này, hàng đợi truyền và danh sách thư mục sao lưu sẽ bị xoá.",
+                    "Your files stay on Telegram. Local data, queued transfers and the backup folder list on this PC will be removed.",
+                ),
+                t("Đăng xuất", "Sign out"),
+                Act::Logout,
+            ),
+            Act::Logout => {
+                self.modal = None;
+                self.leaving = !self.demo;
+                self.screen = Screen::Boot(t("Đang đăng xuất…", "Signing out…").into());
+                self.send(Cmd::Logout);
+            }
+            Act::Sync => {
+                if self.key_missing { self.ask_key(false) } else { self.send(Cmd::Sync) }
+            }
+            Act::CloseModal => {
+                self.modal = None;
+                self.focus = Field::None;
+            }
+            Act::Ok => self.submit(),
+            Act::ViewerClose => self.viewer = None,
+            Act::ViewerStep(d) => self.step_viewer(d),
+            Act::ViewerOpen => {
+                if let Some(v) = &self.viewer {
+                    self.opening = Some((v.item.id.clone(), v.item.name.clone(), 0, v.item.size));
+                    self.send(Cmd::Fetch { id: v.item.id.clone(), purpose: Purpose::Open });
+                }
+            }
+            Act::ViewerPlay => {
+                if let Some(v) = &self.viewer {
+                    self.send(Cmd::Stream(v.item.id.clone()));
+                }
+            }
+            Act::LoginPhone => {
+                self.login_err.clear();
+                self.fa = Edit::new("+84 912 345 678");
+                self.focus = Field::A;
+                self.screen = Screen::Login(Step::Phone);
+            }
+            Act::LoginQr => {
+                self.login_err.clear();
+                self.screen = Screen::Login(Step::Qr(None));
+                self.tell(LoginIn::Qr);
+            }
+            Act::LoginGo => {
+                let v = self.fa.get();
+                if v.trim().is_empty() || self.busy {
+                    return;
+                }
+                let Screen::Login(s) = &self.screen else { return };
+                let m = match s {
+                    Step::Phone => LoginIn::Phone(v),
+                    Step::Code => LoginIn::Code(v),
+                    Step::Password(_) => LoginIn::Password(v),
+                    Step::Qr(_) => return,
+                };
+                self.login_err.clear();
+                self.busy = true;
+                self.tell(m);
+            }
+            Act::Setup => {
+                let (id, h) = (self.fa.get().trim().parse().unwrap_or(0), self.fb.get().trim().to_string());
+                if id == 0 || h.len() != 32 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    self.login_err = t("api_id là số, api_hash gồm 32 ký tự", "api_id is a number, api_hash has 32 characters").into();
+                } else {
+                    self.cfg.api_id = id;
+                    self.cfg.api_hash = h;
+                    self.cfg.save();
+                    self.connect();
+                }
+            }
+            Act::EditApi => {
+                self.cfg.api_id = 0;
+                self.cfg.save();
+                self.connect();
+            }
+            Act::Demo => {
+                self.demo = true;
+                self.connect();
+            }
+            Act::Web(u) => win::shell_open(self.hwnd, u),
+        }
+    }
+
+    fn tell(&self, m: LoginIn) {
+        if let Some(l) = &self.login {
+            let _ = l.send(m);
+        }
+    }
+    pub fn upload(&mut self, paths: Vec<PathBuf>, parent: Id) {
+        if !paths.is_empty() && self.engine.is_some() {
+            self.send(Cmd::Upload { paths, parent });
+        }
+    }
+    fn prompt(&mut self, m: Modal, hint: &str, text: &str) {
+        self.fa = Edit::new(hint).with(text);
+        self.fa.select_all();
+        self.focus = Field::A;
+        self.modal = Some(m);
+    }
+    fn confirm(&mut self, title: &str, body: &str, yes: &str, act: Act) {
+        self.modal = Some(Modal::Confirm { title: title.into(), body: body.into(), yes: yes.into(), act });
+    }
+
+    fn submit(&mut self) {
+        let text = self.fa.get().trim().to_string();
+        let named = matches!(
+            self.modal,
+            Some(Modal::NewFolder | Modal::Rename(_) | Modal::NewAlbum(_) | Modal::RenameAlbum(_))
+        );
+        if named && text.is_empty() {
+            return;
+        }
+        if let Some(Modal::Key { create, err }) = &mut self.modal {
+            if *create && text.chars().count() < 8 {
+                *err = t("Mật khẩu cần ít nhất 8 ký tự", "Use at least 8 characters").into();
+            } else if *create && self.fa.text != self.fb.text {
+                *err = t("Hai lần nhập không giống nhau", "Passwords do not match").into();
+            } else if !text.is_empty() && !self.busy {
+                err.clear();
+                self.busy = true;
+                self.send(Cmd::SetKey(self.fa.get()));
+            }
+            return;
+        }
+        self.focus = Field::None;
+        match self.modal.take() {
+            Some(Modal::NewFolder) => {
+                self.ops(vec![Op::Mkdir { id: new_id(), name: text, parent: self.here(), ts: now() }])
+            }
+            Some(Modal::Rename(id)) => self.ops(vec![Op::Rename { id, name: text }]),
+            Some(Modal::NewAlbum(ids)) => {
+                let id = new_id();
+                let mut o = vec![Op::Album { id: id.clone(), name: text, ts: now() }];
+                if !ids.is_empty() {
+                    o.push(Op::AlbumItems { id, ids, on: true });
+                }
+                self.ops(o)
+            }
+            Some(Modal::RenameAlbum(id)) => self.ops(vec![Op::Album { id, name: text, ts: now() }]),
+            Some(Modal::Confirm { act, .. }) => self.act(act),
+            Some(Modal::Move { ids, pick, .. }) => self.ops(vec![Op::Move { ids, parent: pick }]),
+            _ => {}
+        }
+    }
+
+    pub fn open(&mut self, i: usize) {
+        let Some(it) = self.items.get(i).cloned() else { return };
+        if self.view == View::Trash {
+            return;
+        }
+        match it.cat {
+            Cat::Folder => self.go(View::Folder(it.id)),
+            Cat::Image | Cat::Video | Cat::Audio => self.view_item(it),
+            _ => {
+                self.opening = Some((it.id.clone(), it.name.clone(), 0, it.size));
+                self.send(Cmd::Fetch { id: it.id, purpose: Purpose::Open });
+            }
+        }
+    }
+    fn view_item(&mut self, it: Item) {
+        if it.cat == Cat::Image {
+            self.send(Cmd::Fetch { id: it.id.clone(), purpose: Purpose::Preview });
+        }
+        self.focus = Field::None;
+        self.viewer = Some(Viewer { bmp: None, err: None, prog: (0, it.size), zoom: 1.0, pan: (0.0, 0.0), item: it });
+    }
+    fn step_viewer(&mut self, d: i32) {
+        let Some(v) = &self.viewer else { return };
+        let Some(mut i) = self.items.iter().position(|x| x.id == v.item.id).map(|i| i as i32) else { return };
+        loop {
+            i += d;
+            let Some(it) = usize::try_from(i).ok().and_then(|i| self.items.get(i)) else { return };
+            if matches!(it.cat, Cat::Image | Cat::Video | Cat::Audio) {
+                let it = it.clone();
+                self.sel = HashSet::from([it.id.clone()]);
+                return self.view_item(it);
+            }
+        }
+    }
+
+    fn item_menu(&mut self) {
+        let sel: Vec<&Item> = self.items.iter().filter(|i| self.sel.contains(&i.id)).collect();
+        let Some(first) = sel.first() else { return };
+        let one = sel.len() == 1;
+        let starred = sel.iter().all(|i| i.starred);
+        let mut v = vec![];
+        if self.view == View::Trash {
+            v.push(mi('\u{E7A7}', t("Khôi phục", "Restore"), Act::Restore));
+            v.push(md('\u{E74D}', t("Xoá vĩnh viễn", "Delete forever"), Act::PurgeAsk));
+        } else {
+            if one {
+                v.push(mi('\u{E8E5}', t("Mở", "Open"), Act::Open));
+            }
+            v.push(mi('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)));
+            v.push(mi('\u{E838}', t("Tải xuống vào…", "Download to…"), Act::Download(true)));
+            v.push(None);
+            if one {
+                v.push(mi('\u{E8AC}', t("Đổi tên", "Rename"), Act::Rename));
+            }
+            v.push(mi('\u{E8DE}', t("Chuyển đến…", "Move to…"), Act::MoveAsk));
+            v.push(mi('\u{E93C}', t("Thêm vào bộ sưu tập…", "Add to collection…"), Act::AlbumAsk));
+            if matches!(self.view, View::Album(_)) {
+                v.push(mi('\u{E738}', t("Bỏ khỏi bộ sưu tập", "Remove from collection"), Act::AlbumOut));
+            }
+            v.push(if starred {
+                mi('\u{E735}', t("Bỏ gắn sao", "Unstar"), Act::Star(false))
+            } else {
+                mi('\u{E734}', t("Gắn sao", "Star"), Act::Star(true))
+            });
+            if one && !first.id.is_empty() {
+                v.push(mi('\u{E946}', t("Chi tiết", "Details"), Act::Info));
+            }
+            v.push(None);
+            v.push(md('\u{E74D}', t("Chuyển vào thùng rác", "Move to trash"), Act::Trash));
+        }
+        self.menu = Some(Menu { x: self.m.0, y: self.m.1, items: v });
+    }
+
+    // ---- chuột và bàn phím ----
+
+    fn hit(&self) -> Option<&Act> {
+        self.hits.iter().rev().find(|h| h.q.has(self.m.0, self.m.1)).map(|h| &h.act)
+    }
+    /// Vùng trống của thanh tiêu đề, để Windows kéo cửa sổ.
+    pub fn is_caption(&self, x: f32, y: f32) -> bool {
+        y < TB && self.viewer.is_none() && self.modal.is_none() && self.menu.is_none() && !self.hits.iter().any(|h| h.q.has(x, y))
+    }
+    pub fn max_rect(&self) -> R {
+        r(self.w - 92.0, 0.0, 46.0, 32.0)
+    }
+
+    fn drop_ops(&self, a: &Act, ids: Vec<Id>) -> Option<Vec<Op>> {
+        Some(match a {
+            Act::Nav(View::Folder(f)) if *f != self.here() || !matches!(self.view, View::Folder(_)) => {
+                vec![Op::Move { ids, parent: f.clone() }]
+            }
+            Act::Item(i) if self.items.get(*i).is_some_and(|x| x.is_folder() && !ids.contains(&x.id)) => {
+                vec![Op::Move { ids, parent: self.items[*i].id.clone() }]
+            }
+            Act::Nav(View::Trash) => vec![Op::Trash { ids, ts: now() }],
+            Act::Nav(View::Starred) => vec![Op::Star { ids, on: true }],
+            Act::Nav(View::Album(id)) => vec![Op::AlbumItems { id: id.clone(), ids, on: true }],
+            _ => return None,
+        })
+    }
+    /// Thư mục nhận file kéo từ Explorer.
+    pub fn drop_folder(&self) -> Id {
+        match self.hit() {
+            Some(Act::Item(i)) if self.items.get(*i).is_some_and(|x| x.is_folder()) => self.items[*i].id.clone(),
+            Some(Act::Nav(View::Folder(f))) => f.clone(),
+            _ => self.here(),
+        }
+    }
+
+    pub fn mouse_down(&mut self, ctrl: bool, shift: bool, double: bool) {
+        self.down = self.m;
+        self.blink = Instant::now();
+        let Some(a) = self.hit().cloned() else {
+            self.focus = Field::None;
+            return;
+        };
+        self.drag = Drag::Press { act: a.clone(), was_sel: false };
+        match a {
+            Act::Focus(f) => {
+                self.focus = f;
+                self.drag = Drag::Text(f);
+                let x = self.m.0;
+                if let Some((e, g)) = self.field() {
+                    if double { e.select_all() } else { e.mouse(g, x, shift) }
+                }
+            }
+            Act::Item(i) => {
+                self.focus = Field::None;
+                if double {
+                    self.drag = Drag::None;
+                    return self.open(i);
+                }
+                let Some(id) = self.items.get(i).map(|x| x.id.clone()) else { return };
+                let was = self.sel.contains(&id);
+                if shift {
+                    self.sel.clear();
+                    for k in self.anchor.min(i)..=self.anchor.max(i) {
+                        if let Some(x) = self.items.get(k) {
+                            self.sel.insert(x.id.clone());
+                        }
+                    }
+                } else if ctrl {
+                    if !self.sel.remove(&id) {
+                        self.sel.insert(id);
+                    }
+                    self.anchor = i;
+                } else {
+                    if !was {
+                        self.sel = HashSet::from([id]);
+                    }
+                    self.anchor = i;
+                    self.drag = Drag::Press { act: Act::Item(i), was_sel: was };
+                }
+                self.cur = Some(i);
+            }
+            Act::Blank => {
+                self.focus = Field::None;
+                if !ctrl {
+                    self.sel.clear();
+                }
+                self.drag = Drag::Band { x: self.m.0, y: self.m.1 - self.content().y + self.scroll };
+            }
+            Act::Scroll => {
+                let (_, th, ty) = self.bar();
+                let grab = if self.m.1 >= ty && self.m.1 < ty + th { self.m.1 - ty } else { th / 2.0 };
+                self.drag = Drag::Bar { grab };
+                self.mouse_move();
+            }
+            Act::ViewerArea => {
+                if let Some(v) = &mut self.viewer {
+                    if double {
+                        v.zoom = if v.zoom > 1.0 { 1.0 } else { 2.5 };
+                        v.pan = (0.0, 0.0);
+                    }
+                    self.drag = Drag::Pan { px: v.pan.0, py: v.pan.1 };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn mouse_move(&mut self) {
+        let far = (self.m.0 - self.down.0).hypot(self.m.1 - self.down.1) > 5.0;
+        match self.drag.clone() {
+            Drag::Press { act: Act::Item(_), .. } if far && self.view != View::Trash => self.drag = Drag::Items,
+            Drag::Band { x, y } if far => {
+                let c = self.content();
+                let y2 = self.m.1 - c.y + self.scroll;
+                let band = r(x.min(self.m.0), y.min(y2), (x - self.m.0).abs(), (y - y2).abs());
+                let mut s = HashSet::new();
+                for row in self.rows.iter().filter(|w| w.y < band.bottom() && w.y + w.h > band.y) {
+                    if let RowK::Cells { a, b, cols, k } = row.k {
+                        for i in a..b {
+                            let q = self.cell(row, i - a, cols, k);
+                            if q.hits(&band) {
+                                s.insert(self.items[i].id.clone());
+                            }
+                        }
+                    }
+                }
+                self.sel = s;
+                if self.m.1 < c.y + 20.0 {
+                    self.scroll_to -= 24.0;
+                } else if self.m.1 > c.bottom() - 20.0 {
+                    self.scroll_to += 24.0;
+                }
+            }
+            Drag::Bar { grab } => {
+                let c = self.content();
+                let (_, th, _) = self.bar();
+                let p = (self.m.1 - grab - c.y) / (c.h - th).max(1.0);
+                self.scroll_to = p * (self.height - c.h).max(0.0);
+                self.clamp();
+                self.scroll = self.scroll_to;
+            }
+            Drag::Pan { px, py } => {
+                let (dx, dy) = (self.m.0 - self.down.0, self.m.1 - self.down.1);
+                if let Some(v) = self.viewer.as_mut().filter(|v| v.zoom > 1.0) {
+                    v.pan = (px + dx, py + dy);
+                }
+            }
+            Drag::Text(_) => {
+                let x = self.m.0;
+                if let Some((e, g)) = self.field() {
+                    e.mouse(g, x, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn mouse_up(&mut self) {
+        let hit = self.hit().cloned();
+        match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::Press { act: Act::Item(i), was_sel: true } => {
+                if let Some(x) = self.items.get(i) {
+                    self.sel = HashSet::from([x.id.clone()]);
+                }
+            }
+            Drag::Press { act, .. } if hit.as_ref() == Some(&act) => self.act(act),
+            Drag::Items => {
+                let ids = self.targets();
+                if let Some(o) = hit.and_then(|h| self.drop_ops(&h, ids)) {
+                    let txt = match &o[0] {
+                        Op::Move { .. } => t("Đã chuyển", "Moved"),
+                        Op::Trash { .. } => t("Đã chuyển vào thùng rác", "Moved to trash"),
+                        Op::Star { .. } => t("Đã gắn sao", "Starred"),
+                        _ => t("Đã thêm vào bộ sưu tập", "Added to collection"),
+                    };
+                    self.toast(true, txt, None);
+                    self.ops(o);
+                }
+            }
+            _ => {}
+        }
+    }
+    pub fn right_up(&mut self) {
+        self.menu = None;
+        match self.hit().cloned() {
+            Some(Act::Item(i)) => {
+                let Some(id) = self.items.get(i).map(|x| x.id.clone()) else { return };
+                if !self.sel.contains(&id) {
+                    self.sel = HashSet::from([id]);
+                }
+                self.cur = Some(i);
+                self.item_menu();
+            }
+            Some(Act::Nav(View::Album(id))) => self.act(Act::AlbumMenu(id)),
+            Some(Act::Blank) if matches!(self.view, View::Folder(_)) => {
+                self.act(Act::NewMenu);
+                if let Some(m) = &mut self.menu {
+                    (m.x, m.y) = self.m;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn wheel(&mut self, d: f32, ctrl: bool) {
+        if let Some(v) = &mut self.viewer {
+            let _ = ctrl;
+            let k = if d > 0.0 { 1.2 } else { 1.0 / 1.2 };
+            v.zoom = (v.zoom * k).clamp(1.0, 12.0);
+            if v.zoom <= 1.01 {
+                v.pan = (0.0, 0.0);
+            }
+        } else if self.modal.is_some() {
+            self.modal_scroll = (self.modal_scroll - d * 90.0).max(0.0);
+        } else if self.panel && self.panel_rect().has(self.m.0, self.m.1) {
+            self.panel_scroll = (self.panel_scroll - d * 80.0).max(0.0);
+        } else if self.m.0 < SW {
+            self.side_scroll = (self.side_scroll - d * 60.0).max(0.0);
+        } else {
+            self.scroll_to -= d * 110.0;
+            self.clamp();
+        }
+    }
+    fn clamp(&mut self) {
+        let max = (self.height - self.content().h).max(0.0);
+        self.scroll_to = self.scroll_to.clamp(0.0, max);
+    }
+
+    /// Ô nhập đang có con trỏ.
+    pub fn field(&mut self) -> Option<(&mut Edit, &mut Gfx)> {
+        Some((
+            match self.focus {
+                Field::None => return None,
+                Field::Search => &mut self.search,
+                Field::A => &mut self.fa,
+                Field::B => &mut self.fb,
+            },
+            &mut self.g,
+        ))
+    }
+    pub fn typed(&mut self, s: &str) {
+        self.blink = Instant::now();
+        if let Some((e, _)) = self.field() {
+            e.insert(s);
+            if self.focus == Field::Search {
+                self.searched();
+            }
+        }
+    }
+
+    pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool) {
+        const BACK: u16 = 0x08;
+        const TAB: u16 = 0x09;
+        const ENTER: u16 = 0x0D;
+        const ESC: u16 = 0x1B;
+        const SPACE: u16 = 0x20;
+        const PGUP: u16 = 0x21;
+        const PGDN: u16 = 0x22;
+        const END: u16 = 0x23;
+        const HOME: u16 = 0x24;
+        const LEFT: u16 = 0x25;
+        const UP: u16 = 0x26;
+        const RIGHT: u16 = 0x27;
+        const DOWN: u16 = 0x28;
+        const DEL: u16 = 0x2E;
+        let k = vk;
+        let ch = |c: char| ctrl && k == c as u16;
+        self.blink = Instant::now();
+        if self.focus != Field::None {
+            let search = self.focus == Field::Search;
+            let mut changed = false;
+            let mut handled = true;
+            if let Some((e, _)) = self.field() {
+                match k {
+                    LEFT => e.arrow(-1, shift, ctrl),
+                    RIGHT => e.arrow(1, shift, ctrl),
+                    HOME => e.jump(false, shift),
+                    END => e.jump(true, shift),
+                    BACK => changed = e.back(false, ctrl),
+                    DEL => changed = e.back(true, ctrl),
+                    _ if ch('A') => e.select_all(),
+                    _ if ch('C') || ch('X') => {
+                        if let Some(s) = e.selected() {
+                            win::copy(&s);
+                            if ch('X') {
+                                changed = e.back(false, false);
+                            }
+                        }
+                    }
+                    _ if ch('V') => {
+                        if let Some(s) = win::paste() {
+                            e.insert(&s);
+                            changed = true;
+                        }
+                    }
+                    _ => handled = false,
+                }
+            }
+            if changed && search {
+                self.searched();
+            }
+            if handled {
+                return;
+            }
+            match k {
+                TAB if matches!(self.screen, Screen::Setup) || matches!(self.modal, Some(Modal::Key { create: true, .. })) => {
+                    self.focus = if self.focus == Field::A { Field::B } else { Field::A };
+                    return;
+                }
+                ENTER => {
+                    return match self.screen {
+                        Screen::Setup => self.act(Act::Setup),
+                        Screen::Login(_) => self.act(Act::LoginGo),
+                        _ if search => self.focus = Field::None,
+                        _ => self.submit(),
+                    };
+                }
+                ESC if search => {
+                    self.focus = Field::None;
+                    return self.act(Act::ClearSearch);
+                }
+                _ => {}
+            }
+        }
+        if !matches!(self.screen, Screen::Main) {
+            return;
+        }
+        if self.menu.is_some() {
+            self.menu = None;
+            return;
+        }
+        if self.modal.is_some() {
+            match k {
+                ESC => self.act(Act::CloseModal),
+                ENTER if !matches!(self.modal, Some(Modal::Settings | Modal::Info(..) | Modal::Album(_))) => self.submit(),
+                _ => {}
+            }
+            return;
+        }
+        if self.viewer.is_some() {
+            return match k {
+                ESC | SPACE => self.viewer = None,
+                LEFT | UP => self.step_viewer(-1),
+                RIGHT | DOWN => self.step_viewer(1),
+                ENTER => self.act(Act::ViewerOpen),
+                DEL => self.act(Act::Trash),
+                _ => {}
+            };
+        }
+        match k {
+            _ if ch('F') || k == 0x72 => self.focus = Field::Search,
+            _ if ch('A') => self.sel = self.items.iter().map(|i| i.id.clone()).collect(),
+            _ if ch('U') => self.act(Act::UploadFiles),
+            _ if ch('D') => self.act(Act::Download(false)),
+            _ if ctrl && shift && k == b'N' as u16 => self.act(Act::NewFolder),
+            0x74 => self.act(Act::Sync),
+            0x71 => self.act(Act::Rename),
+            ESC => self.sel.clear(),
+            BACK => self.act(Act::Back),
+            DEL => self.act(if self.view == View::Trash { Act::PurgeAsk } else { Act::Trash }),
+            ENTER | SPACE => {
+                if let Some(i) = self.cur {
+                    self.open(i)
+                }
+            }
+            LEFT | RIGHT | UP | DOWN | HOME | END | PGUP | PGDN => {
+                let n = self.items.len();
+                if n == 0 {
+                    return;
+                }
+                let c = self.content().h;
+                let page = ((c / LINE) as i32).max(1);
+                let i = self.cur.map_or(-1, |c| c as i32);
+                let to = match k {
+                    HOME => 0,
+                    END => n as i32 - 1,
+                    LEFT => i - 1,
+                    RIGHT => i + 1,
+                    UP | DOWN => self.vertical(i.max(0) as usize, k == DOWN) as i32,
+                    PGUP => i - page,
+                    _ => i + page,
+                }
+                .clamp(0, n as i32 - 1) as usize;
+                self.cur = Some(to);
+                if shift {
+                    self.sel = (self.anchor.min(to)..=self.anchor.max(to)).map(|k| self.items[k].id.clone()).collect();
+                } else {
+                    self.anchor = to;
+                    self.sel = HashSet::from([self.items[to].id.clone()]);
+                }
+                if let Some(w) = self.rows.iter().find(|w| matches!(w.k, RowK::Cells { a, b, .. } if (a..b).contains(&to))) {
+                    let (y, h) = (w.y, w.h);
+                    if y < self.scroll_to {
+                        self.scroll_to = y - 8.0;
+                    } else if y + h > self.scroll_to + c {
+                        self.scroll_to = y + h - c + 8.0;
+                    }
+                    self.clamp();
+                }
+            }
+            _ => {}
+        }
+    }
+    /// Mục nằm ngay trên/dưới trong lưới.
+    fn vertical(&self, i: usize, down: bool) -> usize {
+        let rows: Vec<(usize, usize)> = self
+            .rows
+            .iter()
+            .filter_map(|w| if let RowK::Cells { a, b, .. } = w.k { Some((a, b)) } else { None })
+            .collect();
+        let Some(p) = rows.iter().position(|(a, b)| (*a..*b).contains(&i)) else { return i };
+        let q = if down { p + 1 } else { p.wrapping_sub(1) };
+        rows.get(q).map_or(i, |(a, b)| (a + i - rows[p].0).min(b - 1))
+    }
+
+    // ---- vẽ ----
+
+    pub fn hot(&self, q: R) -> bool {
+        let top = if self.menu.is_some() {
+            3
+        } else if self.modal.is_some() {
+            2
+        } else if self.viewer.is_some() {
+            1
+        } else {
+            0
+        };
+        self.level == top && q.has(self.m.0, self.m.1) && self.clip.is_none_or(|c| c.has(self.m.0, self.m.1))
+    }
+    pub fn on(&mut self, q: R, act: Act) {
+        let q = match self.clip {
+            Some(c) => {
+                let (x, y) = (q.x.max(c.x), q.y.max(c.y));
+                r(x, y, q.right().min(c.right()) - x, q.bottom().min(c.bottom()) - y)
+            }
+            None => q,
+        };
+        if q.w > 0.0 && q.h > 0.0 {
+            self.hits.push(Hit { q, act });
+        }
+    }
+    pub fn push_clip(&mut self, q: R) {
+        self.g.clip(q);
+        self.clip = Some(q);
+    }
+    pub fn pop_clip(&mut self) {
+        self.g.unclip();
+        self.clip = None;
+    }
+
+    pub fn icon_btn(&mut self, q: R, i: char, tip: &str, act: Act, c: C) {
+        if self.hot(q) {
+            self.g.round(q, 7.0, if self.viewer.is_some() { C(0xFFFFFF, 0.14) } else { self.th.hover });
+            self.tip = Some((q, tip.into()));
+        }
+        self.g.icon(i, q, 15.0, c);
+        self.on(q, act);
+    }
+    /// `main`: nút chính nền màu; `danger`: nút xoá.
+    pub fn button(&mut self, q: R, icon: Option<char>, s: &str, main: bool, danger: bool, act: Act) {
+        let hot = self.hot(q);
+        let th = self.th;
+        let fg = if main || danger { C(0xFFFFFF, 1.0) } else { th.text };
+        if danger {
+            self.g.round(q, 8.0, th.danger.a(if hot { 0.85 } else { 1.0 }));
+        } else if main {
+            self.g.round(q, 8.0, if th.dark { C(0x2F74E6, 1.0) } else { th.accent });
+            if hot {
+                self.g.round(q, 8.0, C(0xFFFFFF, 0.12));
+            }
+        } else {
+            self.g.round(q, 8.0, th.card);
+            if hot {
+                self.g.round(q, 8.0, th.hover);
+            }
+            self.g.stroke(q, 8.0, th.line, 1.0);
+        }
+        let w = self.g.width(s, 13.5, Wt::Semi);
+        let iw = if icon.is_some() { 24.0 } else { 0.0 };
+        let x = q.x + (q.w - w - iw).max(0.0) / 2.0;
+        if let Some(i) = icon {
+            self.g.icon(i, r(x - 2.0, q.y, 20.0, q.h), 14.0, fg);
+        }
+        self.g.text(s, r(x + iw, q.y, (q.right() - x - iw).max(0.0), q.h), 13.5, Wt::Semi, Al::L, fg);
+        self.on(q, act);
+    }
+    pub fn logo(&mut self, q: R) {
+        let th = self.th;
+        self.g.gradient(q, q.w * 0.28, C(0x2F6BFF, 1.0), th.accent2);
+        // Chữ N gồm ba nét, nét chéo mờ hơn để gợi hình tờ giấy gấp.
+        let (a, b, l, rr) = (q.y + q.h * 0.27, q.y + q.h * 0.73, q.x + q.w * 0.31, q.x + q.w * 0.69);
+        let s = q.w * 0.11;
+        self.g.line(l, a, rr, b, C(0xFFFFFF, 0.6), s);
+        self.g.line(l, a - s * 0.3, l, b + s * 0.3, C(0xFFFFFF, 1.0), s);
+        self.g.line(rr, a - s * 0.3, rr, b + s * 0.3, C(0xFFFFFF, 1.0), s);
+    }
+
+    pub fn paint(&mut self) {
+        (self.w, self.h) = self.g.size();
+        self.frame += 1;
+        self.anim = false;
+        let th = self.th;
+        if self.g.begin(th.bg).is_err() {
+            return;
+        }
+        if self.g.epoch != self.epoch {
+            self.epoch = self.g.epoch;
+            self.thumbs.clear();
+            if let Some(v) = self.viewer.take() {
+                self.view_item(v.item);
+            }
+        }
+        self.hits.clear();
+        self.tip = None;
+        self.clip = None;
+        self.level = 0;
+        if matches!(self.screen, Screen::Main) {
+            self.main();
+        } else {
+            self.welcome();
+        }
+        self.caption();
+        if self.viewer.is_some() {
+            self.level = 1;
+            self.hits.clear();
+            self.draw_viewer();
+        }
+        if self.modal.is_some() {
+            self.level = 2;
+            self.hits.clear();
+            let all = r(0.0, 0.0, self.w, self.h);
+            self.g.fill(all, C(0x05070C, if th.dark { 0.6 } else { 0.38 }));
+            self.on(all, Act::CloseModal);
+            self.draw_modal();
+        }
+        if self.menu.is_some() {
+            self.level = 3;
+            self.hits.clear();
+            self.draw_menu();
+        }
+        self.draw_toasts();
+        self.draw_float();
+        if !self.g.end() {
+            win::redraw(self.hwnd);
+        }
+        if self.thumbs.len() > 500 {
+            let f = self.frame;
+            self.thumbs.retain(|_, (t, at)| matches!(t, Thumb::Wait) || *at + 2 > f);
+        }
+        if self.anim {
+            win::redraw(self.hwnd);
+        }
+    }
+
+    /// Có cần vẽ lại theo nhịp không (con trỏ nháy, gợi ý, thông báo).
+    pub fn wants_tick(&self) -> bool {
+        self.focus != Field::None || !self.toasts.is_empty() || self.tip.is_some() || matches!(self.drag, Drag::Band { .. })
+    }
+    pub fn caret(&self) -> bool {
+        self.blink.elapsed().as_millis() % 1060 < 530
+    }
+
+    fn caption(&mut self) {
+        let th = self.th;
+        for (i, (g, a)) in [('\u{E8BB}', Act::Close), ('\u{E922}', Act::Max), ('\u{E921}', Act::Min)].into_iter().enumerate() {
+            let q = r(self.w - 46.0 * (i + 1) as f32, 0.0, 46.0, 32.0);
+            let g = if i == 1 && win::is_max(self.hwnd) { '\u{E923}' } else { g };
+            let hot = q.has(self.m.0, self.m.1);
+            if hot {
+                self.g.fill(q, if i == 0 { C(0xC42B1C, 1.0) } else { th.hover });
+            }
+            self.g.icon(g, q, 10.0, if hot && i == 0 { C(0xFFFFFF, 1.0) } else { th.text });
+            self.on(q, a);
+        }
+    }
+
+    fn content(&self) -> R {
+        r(SW, TB + BAR, self.w - SW, self.h - TB - BAR)
+    }
+    /// (cần thanh cuộn, chiều cao tay nắm, vị trí tay nắm)
+    fn bar(&self) -> (bool, f32, f32) {
+        let c = self.content();
+        if self.height <= c.h {
+            return (false, 0.0, 0.0);
+        }
+        let h = (c.h * c.h / self.height).max(36.0);
+        (true, h, c.y + (c.h - h) * self.scroll / (self.height - c.h))
+    }
+
+    fn main(&mut self) {
+        let th = self.th;
+        self.g.fill(r(0.0, 0.0, SW, self.h), th.side);
+        self.g.line(SW, 0.0, SW, self.h, th.line.a(0.7), 1.0);
+        self.sidebar();
+        self.topbar();
+        self.body();
+        if self.panel && self.has_transfers() {
+            self.draw_panel();
+        }
+        if !self.sel.is_empty() && self.viewer.is_none() {
+            self.selection_bar();
+        }
+        if self.shell_drop {
+            let c = self.content().inset(10.0);
+            self.g.round(c, 14.0, th.accent.a(0.12));
+            self.g.stroke(c, 14.0, th.accent, 2.0);
+            let q = r(c.x + c.w / 2.0 - 160.0, c.bottom() - 74.0, 320.0, 44.0);
+            self.g.round(q, 22.0, th.accent);
+            self.g.text(t("Thả để tải lên Telegram", "Drop to upload to Telegram"), q, 15.0, Wt::Semi, Al::C, C(0xFFFFFF, 1.0));
+        }
+    }
+
+    fn nav(&mut self, y: f32, icon: char, s: &str, v: View, tail: &str, col: Option<C>) {
+        let th = self.th;
+        let q = r(10.0, y, SW - 20.0, 34.0);
+        let on = self.view == v || (matches!(self.view, View::Folder(_)) && v == View::Folder(String::new()));
+        let a = Act::Nav(v);
+        let dropping = self.drag == Drag::Items && self.hot(q) && self.drop_ops(&a, vec![]).is_some();
+        if on || dropping {
+            self.g.round(q, 8.0, if dropping { th.accent.a(0.35) } else { th.sel });
+        } else if self.hot(q) {
+            self.g.round(q, 8.0, th.hover);
+        }
+        self.g.icon(icon, r(q.x + 8.0, q.y, 22.0, q.h), 15.0, col.unwrap_or(if on { th.accent } else { th.sub }));
+        let tw = if tail.is_empty() { 0.0 } else { self.g.width(tail, 12.0, Wt::Normal) + 6.0 };
+        self.g.text(s, r(q.x + 38.0, q.y, q.w - 48.0 - tw, q.h), 13.5, if on { Wt::Semi } else { Wt::Normal }, Al::L, th.text);
+        self.g.text(tail, r(q.x, q.y, q.w - 10.0, q.h), 12.0, Wt::Normal, Al::R, th.sub);
+        self.on(q, a);
+    }
+
+    fn sidebar(&mut self) {
+        let th = self.th;
+        self.logo(r(14.0, 10.0, 26.0, 26.0));
+        self.g.text("NexDrive", r(50.0, 10.0, 130.0, 26.0), 15.0, Wt::Bold, Al::L, th.text);
+        self.button(r(14.0, TB + 8.0, SW - 28.0, 40.0), Some('\u{E710}'), t("Mới", "New"), true, false, Act::NewMenu);
+        let mut y = TB + 62.0;
+        for (i, s, v) in [
+            ('\u{E8B7}', t("Tất cả file", "All files"), View::Folder(String::new())),
+            ('\u{EB9F}', t("Ảnh & video", "Photos & videos"), View::Photos),
+            ('\u{E81C}', t("Gần đây", "Recent"), View::Recent),
+            ('\u{E734}', t("Gắn sao", "Starred"), View::Starred),
+            ('\u{E74D}', t("Thùng rác", "Trash"), View::Trash),
+        ] {
+            self.nav(y, i, s, v, "", None);
+            y += 36.0;
+        }
+        y += 14.0;
+        self.g.text(t("Bộ sưu tập", "Collections"), r(20.0, y, 150.0, 24.0), 12.0, Wt::Semi, Al::L, th.sub);
+        self.icon_btn(r(SW - 40.0, y - 2.0, 28.0, 28.0), '\u{E710}', t("Bộ sưu tập mới", "New collection"), Act::NewAlbum, th.sub);
+        y += 28.0;
+        let foot = 116.0;
+        let area = r(0.0, y, SW, (self.h - foot - y).max(0.0));
+        let albums = self.albums.clone();
+        self.side_scroll = self.side_scroll.min((albums.len() as f32 * 36.0 - area.h).max(0.0));
+        self.push_clip(area);
+        if albums.is_empty() {
+            self.g.para(
+                t("Gom ảnh và file từ nhiều thư mục vào một chỗ.", "Group files from any folder in one place."),
+                r(20.0, y + 2.0, SW - 40.0, 60.0),
+                12.5,
+                Wt::Normal,
+                Al::L,
+                th.sub,
+            );
+        }
+        for (i, a) in albums.iter().enumerate() {
+            let y = y + i as f32 * 36.0 - self.side_scroll;
+            if y > area.y - 36.0 && y < area.bottom() {
+                self.nav(y, '\u{E93C}', &a.name, View::Album(a.id.clone()), &a.count.to_string(), None);
+            }
+        }
+        self.pop_clip();
+
+        // Dung lượng đang dùng, chia màu theo loại file.
+        let y = self.h - foot;
+        self.g.line(14.0, y, SW - 14.0, y, th.line.a(0.7), 1.0);
+        let s = format!("{} · {} file", human(self.stats.bytes), self.stats.files);
+        self.g.text(&s, r(18.0, y + 10.0, SW - 36.0, 20.0), 12.5, Wt::Normal, Al::L, th.sub);
+        let bar = r(18.0, y + 36.0, SW - 36.0, 6.0);
+        self.g.round(bar, 3.0, th.line);
+        if self.stats.bytes > 0 {
+            let mut x = bar.x;
+            let by = self.stats.by_cat;
+            for (i, b) in by.iter().enumerate() {
+                let w = bar.w * *b as f32 / self.stats.bytes as f32;
+                if w >= 1.0 {
+                    self.g.round(r(x, bar.y, (w - 1.5).max(1.5), bar.h), 2.0, cat_style(Cat::from_u8(i as u8)).1);
+                }
+                x += w;
+            }
+        }
+        let q = r(10.0, y + 56.0, SW - 20.0, 48.0);
+        if self.hot(q) {
+            self.g.round(q, 9.0, th.hover);
+        }
+        let name = self.acc.as_ref().map_or(String::new(), |a| a.name.clone());
+        self.g.gradient(r(q.x + 8.0, q.y + 8.0, 32.0, 32.0), 16.0, C(0x6A7CFF, 1.0), th.accent2);
+        let ini: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+        self.g.text(&ini, r(q.x + 8.0, q.y + 8.0, 32.0, 32.0), 14.0, Wt::Bold, Al::C, C(0xFFFFFF, 1.0));
+        self.g.text(&name, r(q.x + 50.0, q.y + 6.0, q.w - 86.0, 18.0), 13.0, Wt::Semi, Al::L, th.text);
+        let sub = if self.demo { t("Chạy thử trên máy", "Local demo") } else { "Telegram" };
+        self.g.text(sub, r(q.x + 50.0, q.y + 24.0, q.w - 86.0, 16.0), 12.0, Wt::Normal, Al::L, th.sub);
+        self.g.icon('\u{E713}', r(q.right() - 34.0, q.y, 26.0, q.h), 14.0, th.sub);
+        self.on(q, Act::Settings);
+    }
+
+    fn has_transfers(&self) -> bool {
+        let l = &self.transfers;
+        l.active + l.queued + l.paused + l.failed + l.done > 0
+    }
+
+    fn topbar(&mut self) {
+        let th = self.th;
+        self.search.hint = t("Tìm file, gõ không dấu cũng được", "Search files").into();
+        let q = r(SW + 16.0, 7.0, (self.w - SW - 330.0).clamp(160.0, 460.0), 34.0);
+        let (f, c) = (self.focus == Field::Search, self.caret());
+        self.search.draw(&mut self.g, &th, q, f, c);
+        self.on(q, Act::Focus(Field::Search));
+        if !self.search.text.is_empty() {
+            self.icon_btn(r(q.right() - 32.0, q.y + 4.0, 26.0, 26.0), '\u{E8BB}', t("Xoá tìm kiếm", "Clear search"), Act::ClearSearch, th.sub);
+        }
+        // Trạng thái đồng bộ và nút hàng truyền file.
+        let mut x = self.w - 138.0 - 44.0;
+        let (busy, err) = self.sync.clone();
+        let (i, col, tip) = match (&err, busy) {
+            (Some(e), _) => ('\u{E783}', th.danger, e.clone()),
+            (None, true) => ('\u{E895}', th.accent, t("Đang đồng bộ", "Syncing").into()),
+            _ => ('\u{E73E}', th.ok, t("Đã đồng bộ, bấm để kiểm tra lại (F5)", "In sync, click to check again (F5)").into()),
+        };
+        self.icon_btn(r(x, 8.0, 32.0, 32.0), i, &tip, Act::Sync, col);
+        if self.has_transfers() {
+            x -= 38.0;
+            let n = self.transfers.active + self.transfers.queued;
+            let c = if self.transfers.failed > 0 { th.danger } else { th.text };
+            self.icon_btn(r(x, 8.0, 32.0, 32.0), '\u{E8AB}', t("Truyền file", "Transfers"), Act::Panel, c);
+            if n > 0 {
+                let s = if n > 99 { "99+".into() } else { n.to_string() };
+                let w = self.g.width(&s, 10.0, Wt::Bold) + 9.0;
+                let b = r(x + 32.0 - w * 0.6, 6.0, w, 15.0);
+                self.g.round(b, 7.5, th.accent);
+                self.g.text(&s, b, 10.0, Wt::Bold, Al::C, C(0xFFFFFF, 1.0));
+            }
+        }
+
+        // Đường dẫn.
+        let y = TB;
+        let mut x = SW + 16.0;
+        let end = self.w - 150.0;
+        if !self.back.is_empty() {
+            self.icon_btn(r(x, y + 11.0, 32.0, 32.0), '\u{E72B}', t("Quay lại", "Back"), Act::Back, th.text);
+            x += 40.0;
+        }
+        let title = match &self.view {
+            View::Folder(_) => t("Tất cả file", "All files").to_string(),
+            View::Photos => t("Ảnh & video", "Photos & videos").into(),
+            View::Recent => t("Gần đây", "Recent").into(),
+            View::Starred => t("Gắn sao", "Starred").into(),
+            View::Trash => t("Thùng rác", "Trash").into(),
+            View::Album(id) => self.albums.iter().find(|a| &a.id == id).map_or(String::new(), |a| a.name.clone()),
+            View::Search(_) => format!("{} {}", self.items.len(), t("kết quả", "results")),
+        };
+        let mut parts = vec![(String::new(), title)];
+        parts.extend(self.crumbs.clone());
+        // Đường dẫn quá dài thì bỏ các mục giữa.
+        if parts.len() > 4 {
+            let n = parts.len();
+            parts.splice(1..n - 2, [(parts[n - 3].0.clone(), "…".to_string())]);
+        }
+        let n = parts.len();
+        for (i, (id, s)) in parts.into_iter().enumerate() {
+            let last = i == n - 1;
+            let w = (self.g.width(&s, 17.0, Wt::Semi) + 14.0).min((end - x).max(0.0)).min(if last { 600.0 } else { 220.0 });
+            let q = r(x, y + 11.0, w, 32.0);
+            if !last {
+                let a = Act::Nav(View::Folder(id));
+                if self.hot(q) {
+                    let c = if self.drag == Drag::Items { th.accent.a(0.35) } else { th.hover };
+                    self.g.round(q, 7.0, c);
+                }
+                self.on(q, a);
+            }
+            self.g.text(&s, r(q.x + 7.0, q.y, q.w - 8.0, q.h), 17.0, Wt::Semi, Al::L, if last { th.text } else { th.sub });
+            x += w;
+            if !last {
+                self.g.icon('\u{E76C}', r(x, q.y, 18.0, q.h), 10.0, th.sub);
+                x += 18.0;
+            }
+        }
+        let mut x = self.w - 48.0;
+        if self.view == View::Trash {
+            if !self.items.is_empty() {
+                self.button(r(self.w - 156.0, y + 10.0, 140.0, 34.0), None, t("Dọn sạch", "Empty trash"), false, false, Act::EmptyAsk);
+            }
+        } else if !matches!(self.view, View::Photos) {
+            let (i, s) = if self.cfg.list { ('\u{F0E2}', t("Xem dạng lưới", "Grid view")) } else { ('\u{E8FD}', t("Xem dạng danh sách", "List view")) };
+            self.icon_btn(r(x, y + 11.0, 32.0, 32.0), i, s, Act::Grid, th.text);
+            x -= 38.0;
+            if !matches!(self.view, View::Recent) {
+                self.icon_btn(r(x, y + 11.0, 32.0, 32.0), '\u{E8CB}', t("Sắp xếp", "Sort"), Act::SortMenu, th.text);
+            }
+        }
+    }
+
+    fn layout_rows(&mut self) {
+        let c = self.content();
+        let key = (Arc::as_ptr(&self.items) as usize, c.w.to_bits(), self.cfg.list, self.seq);
+        if key == self.rows_key {
+            return;
+        }
+        self.rows_key = key;
+        let w = c.w - 40.0;
+        let mut rows = vec![];
+        let mut y = 4.0;
+        let n = self.items.len();
+        let grid = |rows: &mut Vec<Row>, y: &mut f32, a: usize, b: usize, min: f32, h: &dyn Fn(f32) -> f32, k: Kind| {
+            let gap = if k == Kind::Photo { 6.0 } else { 14.0 };
+            let cols = (((w + gap) / (min + gap)) as usize).max(1);
+            let cw = (w + gap) / cols as f32 - gap;
+            let mut i = a;
+            while i < b {
+                let e = (i + cols).min(b);
+                rows.push(Row { y: *y, h: h(cw), k: RowK::Cells { a: i, b: e, cols, k } });
+                *y += h(cw) + gap;
+                i = e;
+            }
+        };
+        if self.view == View::Photos {
+            let mut a = 0;
+            while a < n {
+                let m = month(self.items[a].mtime);
+                let b = (a..n).find(|i| month(self.items[*i].mtime) != m).unwrap_or(n);
+                let s = if nex_core::lang::is_english() { format!("{}/{}", m.1, m.0) } else { format!("Tháng {}, {}", m.1, m.0) };
+                rows.push(Row { y, h: 40.0, k: RowK::Head(s) });
+                y += 40.0;
+                grid(&mut rows, &mut y, a, b, 150.0, &|w| w, Kind::Photo);
+                y += 12.0;
+                a = b;
+            }
+        } else if self.cfg.list {
+            for i in 0..n {
+                rows.push(Row { y, h: LINE, k: RowK::Cells { a: i, b: i + 1, cols: 1, k: Kind::Line } });
+                y += LINE;
+            }
+        } else {
+            // Trong lưới, thư mục là thẻ nhỏ ở trên; danh sách trộn thì từng đoạn liền nhau.
+            let mut a = 0;
+            while a < n {
+                let f = self.items[a].is_folder();
+                let b = (a..n).find(|i| self.items[*i].is_folder() != f).unwrap_or(n);
+                if f {
+                    grid(&mut rows, &mut y, a, b, 210.0, &|_| 56.0, Kind::Chip);
+                    y += 8.0;
+                } else {
+                    grid(&mut rows, &mut y, a, b, 178.0, &|w| (w * 0.68).round() + 54.0, Kind::Card);
+                }
+                a = b;
+            }
+        }
+        self.height = y + 84.0;
+        self.rows = rows;
+        self.clamp();
+    }
+    fn cell(&self, w: &Row, i: usize, cols: usize, k: Kind) -> R {
+        let c = self.content();
+        let full = c.w - 40.0;
+        let gap = if k == Kind::Photo { 6.0 } else { 14.0 };
+        let cw = (full + gap) / cols as f32 - gap;
+        r(c.x + 20.0 + i as f32 * (cw + gap), w.y, cw, w.h)
+    }
+
+    fn body(&mut self) {
+        self.layout_rows();
+        let c = self.content();
+        let th = self.th;
+        let d = self.scroll_to - self.scroll;
+        if d.abs() > 0.5 {
+            self.scroll += d * 0.28;
+            self.anim = true;
+        } else {
+            self.scroll = self.scroll_to;
+        }
+        self.on(c, Act::Blank);
+        if self.items.is_empty() {
+            return self.empty(c);
+        }
+        self.push_clip(c);
+        let first = self.rows.partition_point(|w| w.y + w.h < self.scroll);
+        let rows = std::mem::take(&mut self.rows);
+        for w in &rows[first..] {
+            let dy = c.y - self.scroll;
+            if w.y + dy > c.bottom() {
+                break;
+            }
+            match &w.k {
+                RowK::Head(s) => self.g.text(s, r(c.x + 20.0, w.y + dy, 400.0, w.h), 15.0, Wt::Semi, Al::L, th.text),
+                RowK::Cells { a, b, cols, k } => {
+                    for i in *a..*b {
+                        let mut q = self.cell(w, i - a, *cols, *k);
+                        q.y += dy;
+                        self.draw_item(i, q, *k);
+                    }
+                }
+            }
+        }
+        self.rows = rows;
+        if let Drag::Band { x, y } = self.drag {
+            let y = y + c.y - self.scroll;
+            let q = r(x.min(self.m.0), y.min(self.m.1), (x - self.m.0).abs(), (y - self.m.1).abs());
+            self.g.fill(q, th.accent.a(0.12));
+            self.g.stroke(q, 0.0, th.accent.a(0.7), 1.0);
+        }
+        self.pop_clip();
+        let (need, h, y) = self.bar();
+        if need {
+            let track = r(self.w - 14.0, c.y, 14.0, c.h);
+            let on = self.hot(track) || matches!(self.drag, Drag::Bar { .. });
+            let w = if on { 8.0 } else { 4.0 };
+            self.g.round(r(self.w - w - 3.0, y + 2.0, w, h - 4.0), w / 2.0, th.sub.a(if on { 0.7 } else { 0.4 }));
+            self.on(track, Act::Scroll);
+        }
+    }
+
+    fn empty(&mut self, c: R) {
+        let th = self.th;
+        let (icon, a, b) = match &self.view {
+            View::Folder(_) => (
+                '\u{E898}',
+                t("Kéo file vào đây để bắt đầu", "Drop files here to start"),
+                t("File gửi thẳng vào kênh NexDrive từ điện thoại cũng hiện ở đây.", "Files you send to the NexDrive channel from your phone show up here too."),
+            ),
+            View::Photos => ('\u{EB9F}', t("Chưa có ảnh hay video", "No photos or videos yet"), t("Ảnh tải lên sẽ tự xếp theo tháng.", "Uploads are grouped by month.")),
+            View::Recent => ('\u{E81C}', t("Chưa có gì gần đây", "Nothing recent"), ""),
+            View::Starred => ('\u{E734}', t("Chưa gắn sao mục nào", "Nothing starred"), t("Gắn sao những thứ hay dùng để tìm nhanh.", "Star the things you use often.")),
+            View::Album(_) => ('\u{E93C}', t("Bộ sưu tập đang trống", "This collection is empty"), t("Kéo file thả vào tên bộ sưu tập ở bên trái.", "Drag files onto the collection name on the left.")),
+            View::Trash => ('\u{E74D}', t("Thùng rác trống", "Trash is empty"), ""),
+            View::Search(_) => ('\u{E721}', t("Không tìm thấy gì", "Nothing found"), t("Thử từ khoá ngắn hơn.", "Try a shorter keyword.")),
+        };
+        let y = c.y + c.h * 0.32;
+        let cx = c.x + c.w / 2.0;
+        self.g.circle(cx, y, 44.0, th.accent.a(0.12));
+        self.g.icon(icon, r(cx - 44.0, y - 44.0, 88.0, 88.0), 34.0, th.accent);
+        self.g.text(a, r(c.x, y + 62.0, c.w, 28.0), 18.0, Wt::Semi, Al::C, th.text);
+        self.g.text(b, r(c.x, y + 92.0, c.w, 22.0), 13.5, Wt::Normal, Al::C, th.sub);
+        if matches!(self.view, View::Folder(_)) {
+            self.button(r(cx - 80.0, y + 130.0, 160.0, 38.0), Some('\u{E898}'), t("Chọn file", "Choose files"), true, false, Act::UploadFiles);
+        }
+    }
+
+    /// Vẽ ảnh thu nhỏ nếu có, không thì biểu tượng loại file.
+    pub fn draw_thumb(&mut self, it: &Item, q: R, rad: f32, icon: f32) {
+        let (g, col) = cat_style(it.cat);
+        if matches!(it.cat, Cat::Image | Cat::Video | Cat::Doc) {
+            match self.thumbs.get_mut(&it.id) {
+                None => {
+                    self.thumbs.insert(it.id.clone(), (Thumb::Wait, self.frame));
+                    self.send(Cmd::Thumb(it.id.clone()));
+                }
+                Some((Thumb::Yes(b), at)) => {
+                    *at = self.frame;
+                    let b = b.clone();
+                    self.g.cover(&b, q, rad);
+                    if it.cat == Cat::Video && q.w > 60.0 {
+                        let (x, y) = (q.x + q.w / 2.0, q.y + q.h / 2.0);
+                        self.g.circle(x, y, 18.0, C(0, 0.55));
+                        self.g.icon('\u{E768}', r(x - 17.0, y - 18.0, 36.0, 36.0), 15.0, C(0xFFFFFF, 1.0));
+                    }
+                    return;
+                }
+                Some((_, at)) => *at = self.frame,
+            }
+        }
+        self.g.round(q, rad, col.a(if self.th.dark { 0.13 } else { 0.10 }));
+        self.g.icon(g, q, icon, col);
+    }
+
+    fn draw_item(&mut self, i: usize, q: R, k: Kind) {
+        let th = self.th;
+        let items = self.items.clone();
+        let it = &items[i];
+        let sel = self.sel.contains(&it.id);
+        let hot = self.hot(q);
+        let target = self.drag == Drag::Items && hot && it.is_folder() && !sel;
+        let cur = self.cur == Some(i) && self.focus == Field::None;
+        let (icon, col) = cat_style(it.cat);
+        self.on(q, Act::Item(i));
+        let check = match k {
+            Kind::Line => {
+                if sel || target {
+                    self.g.round(q, 7.0, if target { th.accent.a(0.35) } else { th.sel });
+                } else if hot {
+                    self.g.round(q, 7.0, th.hover);
+                }
+                let tq = r(q.x + 38.0, q.y + 7.0, 30.0, 30.0);
+                if it.is_folder() { self.g.icon('\u{E8D5}', tq, 20.0, col) } else { self.draw_thumb(it, tq, 5.0, 15.0) }
+                let right = 250.0;
+                self.g.text(&it.name, r(q.x + 80.0, q.y, q.w - 90.0 - right, q.h), 13.5, Wt::Normal, Al::L, th.text);
+                let size = if it.is_folder() { "—".into() } else { human(it.size) };
+                self.g.text(&size, r(q.right() - right, q.y, 90.0, q.h), 12.5, Wt::Normal, Al::R, th.sub);
+                self.g.text(&date(it.mtime), r(q.right() - 150.0, q.y, 138.0, q.h), 12.5, Wt::Normal, Al::R, th.sub);
+                if it.starred {
+                    self.g.icon('\u{E735}', r(q.right() - right - 20.0, q.y, 18.0, q.h), 12.0, th.star);
+                }
+                r(q.x + 9.0, q.y + 12.0, 20.0, 20.0)
+            }
+            Kind::Chip => {
+                self.g.round(q, 11.0, if target { th.accent.a(0.35) } else if sel { th.sel } else { th.card });
+                if hot && !sel && !target {
+                    self.g.round(q, 11.0, th.hover);
+                }
+                self.g.stroke(q, 11.0, if sel || target { th.accent } else { th.line }, 1.0);
+                self.g.icon('\u{E8D5}', r(q.x + 10.0, q.y, 32.0, q.h), 22.0, col);
+                let s = if it.starred { 24.0 } else { 0.0 };
+                self.g.text(&it.name, r(q.x + 50.0, q.y, q.w - 60.0 - s, q.h), 13.5, Wt::Semi, Al::L, th.text);
+                if it.starred {
+                    self.g.icon('\u{E735}', r(q.right() - 30.0, q.y, 18.0, q.h), 12.0, th.star);
+                }
+                r(0.0, 0.0, 0.0, 0.0)
+            }
+            Kind::Card => {
+                let ph = q.h - 54.0;
+                self.g.round(q, 12.0, if sel { th.sel } else { th.card });
+                self.draw_thumb(it, r(q.x + 6.0, q.y + 6.0, q.w - 12.0, ph - 4.0), 8.0, 34.0);
+                if hot && !sel {
+                    self.g.round(q, 12.0, th.hover);
+                }
+                self.g.stroke(q, 12.0, if sel { th.accent } else { th.line }, if sel { 1.5 } else { 1.0 });
+                self.g.icon(icon, r(q.x + 8.0, q.y + ph + 7.0, 22.0, 18.0), 13.0, col);
+                self.g.text(&it.name, r(q.x + 33.0, q.y + ph + 6.0, q.w - 42.0, 20.0), 13.0, Wt::Semi, Al::L, th.text);
+                let s = format!("{} · {}", human(it.size), date(it.mtime));
+                self.g.text(&s, r(q.x + 33.0, q.y + ph + 26.0, q.w - 42.0, 18.0), 11.5, Wt::Normal, Al::L, th.sub);
+                self.badges(it, q.right() - 12.0, q.y + 12.0);
+                r(q.x + 13.0, q.y + 13.0, 22.0, 22.0)
+            }
+            Kind::Photo => {
+                self.draw_thumb(it, q, 8.0, 34.0);
+                if sel {
+                    self.g.round(q, 8.0, th.accent.a(0.28));
+                    self.g.stroke(q, 8.0, th.accent, 3.0);
+                } else if hot {
+                    self.g.round(q, 8.0, C(0, 0.18));
+                }
+                self.badges(it, q.right() - 8.0, q.y + 8.0);
+                r(q.x + 8.0, q.y + 8.0, 22.0, 22.0)
+            }
+        };
+        if cur && !sel {
+            self.g.stroke(q, 8.0, th.accent.a(0.6), 1.0);
+        }
+        if check.w > 0.0 && (sel || hot) && self.drag != Drag::Items {
+            if sel {
+                self.g.round(check, 6.0, th.accent);
+                self.g.icon('\u{E73E}', check, 12.0, C(0xFFFFFF, 1.0));
+            } else {
+                self.g.round(check, 6.0, th.card.a(0.92));
+                self.g.stroke(check, 6.0, th.sub, 1.2);
+            }
+            self.on(check, Act::Check(i));
+        }
+    }
+    fn badges(&mut self, it: &Item, right: f32, y: f32) {
+        let mut x = right;
+        for (on, g, c) in [(it.starred, '\u{E735}', self.th.star), (it.enc, '\u{E72E}', C(0xFFFFFF, 1.0))] {
+            if on {
+                x -= 22.0;
+                let q = r(x, y, 20.0, 20.0);
+                self.g.round(q, 10.0, C(0, 0.5));
+                self.g.icon(g, q, 11.0, c);
+            }
+        }
+    }
+
+    fn selection_bar(&mut self) {
+        let th = self.th;
+        let trash = self.view == View::Trash;
+        let starred = self.items.iter().filter(|i| self.sel.contains(&i.id)).all(|i| i.starred);
+        let label = format!("{} {}", self.sel.len(), t("đã chọn", "selected"));
+        let bytes: u64 = self.items.iter().filter(|i| self.sel.contains(&i.id)).map(|i| i.size).sum();
+        let label = if bytes > 0 { format!("{label} · {}", human(bytes)) } else { label };
+        let mut v: Vec<(char, &str, Act)> = if trash {
+            vec![('\u{E7A7}', t("Khôi phục", "Restore"), Act::Restore), ('\u{E74D}', t("Xoá vĩnh viễn", "Delete forever"), Act::PurgeAsk)]
+        } else {
+            vec![
+                ('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)),
+                if starred {
+                    ('\u{E735}', t("Bỏ gắn sao", "Unstar"), Act::Star(false))
+                } else {
+                    ('\u{E734}', t("Gắn sao", "Star"), Act::Star(true))
+                },
+                ('\u{E93C}', t("Thêm vào bộ sưu tập", "Add to collection"), Act::AlbumAsk),
+                ('\u{E8DE}', t("Chuyển đến", "Move to"), Act::MoveAsk),
+                ('\u{E74D}', t("Chuyển vào thùng rác", "Move to trash"), Act::Trash),
+            ]
+        };
+        v.push(('\u{E8BB}', t("Bỏ chọn", "Clear selection"), Act::Unselect));
+        let lw = self.g.width(&label, 13.5, Wt::Semi) + 30.0;
+        let w = lw + v.len() as f32 * 40.0 + 10.0;
+        let c = self.content();
+        let q = r(c.x + (c.w - w) / 2.0, self.h - 66.0, w, 48.0);
+        self.g.shadow(q, 14.0, 16.0, 0.35);
+        self.g.round(q, 14.0, th.card);
+        self.g.stroke(q, 14.0, th.line, 1.0);
+        self.on(q, Act::Nothing);
+        self.g.text(&label, r(q.x + 18.0, q.y, lw, q.h), 13.5, Wt::Semi, Al::L, th.text);
+        for (i, (g, s, a)) in v.into_iter().enumerate() {
+            let c = if matches!(a, Act::Trash | Act::PurgeAsk) { th.danger } else { th.text };
+            self.icon_btn(r(q.x + lw + i as f32 * 40.0, q.y + 6.0, 36.0, 36.0), g, s, a, c);
+        }
+    }
+
+    fn panel_rect(&self) -> R {
+        let n = self.transfers.rows.len().min(6) as f32;
+        let h = (58.0 + n * 58.0).min(self.h - TB - 90.0);
+        let up = if self.sel.is_empty() { 16.0 } else { 78.0 };
+        r(self.w - 396.0, self.h - h - up, 380.0, h)
+    }
+    fn draw_panel(&mut self) {
+        let th = self.th;
+        let l = self.transfers.clone();
+        let q = self.panel_rect();
+        self.g.shadow(q, 14.0, 18.0, 0.35);
+        self.g.round(q, 14.0, th.card);
+        self.g.stroke(q, 14.0, th.line, 1.0);
+        self.on(q, Act::Nothing);
+        let left = l.active + l.queued;
+        let speed: u64 = l.rows.iter().map(|x| x.speed).sum();
+        let head = if l.flood_secs > 0 {
+            format!("{} {}s", t("Telegram bắt chờ", "Telegram asked to wait"), l.flood_secs)
+        } else if left > 0 {
+            format!("{} {left} file · {}/s", t("Đang truyền", "Transferring"), human(speed))
+        } else if l.failed > 0 {
+            format!("{} {}", l.failed, t("file lỗi", "failed"))
+        } else if l.paused > 0 {
+            format!("{} {}", l.paused, t("file đang tạm dừng", "paused"))
+        } else {
+            t("Đã xong", "All done").into()
+        };
+        self.g.text(&head, r(q.x + 18.0, q.y, q.w - 140.0, 48.0), 14.0, Wt::Semi, Al::L, if l.flood_secs > 0 { th.star } else { th.text });
+        let mut x = q.right() - 42.0;
+        self.icon_btn(r(x, q.y + 8.0, 32.0, 32.0), '\u{E70D}', t("Thu gọn", "Collapse"), Act::Panel, th.sub);
+        if l.done > 0 {
+            x -= 34.0;
+            self.icon_btn(r(x, q.y + 8.0, 32.0, 32.0), '\u{E75C}', t("Xoá mục đã xong", "Clear finished"), Act::ClearDone, th.sub);
+        }
+        x -= 34.0;
+        if left > 0 {
+            self.icon_btn(r(x, q.y + 8.0, 32.0, 32.0), '\u{E769}', t("Tạm dừng tất cả", "Pause all"), Act::Pause(None), th.sub);
+        } else if l.paused + l.failed > 0 {
+            self.icon_btn(r(x, q.y + 8.0, 32.0, 32.0), '\u{E768}', t("Tiếp tục tất cả", "Resume all"), Act::Resume(None), th.sub);
+        }
+        let area = r(q.x, q.y + 48.0, q.w, q.h - 54.0);
+        self.panel_scroll = self.panel_scroll.min((l.rows.len() as f32 * 58.0 - area.h).max(0.0));
+        self.push_clip(area);
+        for (i, x) in l.rows.iter().enumerate() {
+            let y = area.y + i as f32 * 58.0 - self.panel_scroll;
+            if y > area.bottom() || y < area.y - 58.0 {
+                continue;
+            }
+            let c = match x.state {
+                TState::Done => th.ok,
+                TState::Failed => th.danger,
+                TState::Running => th.accent,
+                _ => th.sub,
+            };
+            let ic = r(q.x + 14.0, y + 9.0, 34.0, 34.0);
+            self.g.round(ic, 9.0, c.a(0.14));
+            self.g.icon(if x.state == TState::Done { '\u{E73E}' } else if x.up { '\u{E898}' } else { '\u{E896}' }, ic, 14.0, c);
+            self.g.text(&x.name, r(q.x + 58.0, y + 6.0, q.w - 140.0, 18.0), 13.0, Wt::Semi, Al::L, th.text);
+            let sub = match x.state {
+                TState::Running if x.done == 0 => t("Đang chuẩn bị…", "Preparing…").into(),
+                TState::Running => format!("{} / {} · {}/s", human(x.done), human(x.size), human(x.speed)),
+                TState::Queued => t("Đang chờ", "Queued").into(),
+                TState::Paused => format!("{} · {}", t("Tạm dừng", "Paused"), human(x.done)),
+                TState::Done => human(x.size),
+                TState::Failed => x.error.clone(),
+            };
+            self.g.text(&sub, r(q.x + 58.0, y + 24.0, q.w - 140.0, 16.0), 11.5, Wt::Normal, Al::L, if x.state == TState::Failed { th.danger } else { th.sub });
+            if matches!(x.state, TState::Running | TState::Paused) {
+                let b = r(q.x + 58.0, y + 45.0, q.w - 76.0, 4.0);
+                self.g.round(b, 2.0, th.line);
+                let p = (x.done as f32 / x.size.max(1) as f32).min(1.0);
+                self.g.round(r(b.x, b.y, (b.w * p).max(4.0), b.h), 2.0, c);
+            }
+            let b1 = r(q.right() - 74.0, y + 8.0, 30.0, 30.0);
+            let b2 = r(q.right() - 42.0, y + 8.0, 30.0, 30.0);
+            match x.state {
+                TState::Running | TState::Queued => self.icon_btn(b1, '\u{E769}', t("Tạm dừng", "Pause"), Act::Pause(Some(x.id)), th.sub),
+                TState::Paused => self.icon_btn(b1, '\u{E768}', t("Tiếp tục", "Resume"), Act::Resume(Some(x.id)), th.sub),
+                TState::Failed => self.icon_btn(b1, '\u{E72C}', t("Thử lại", "Retry"), Act::Resume(Some(x.id)), th.sub),
+                TState::Done => {}
+            }
+            if x.state != TState::Done {
+                self.icon_btn(b2, '\u{E711}', t("Huỷ", "Cancel"), Act::Cancel(x.id), th.sub);
+            }
+        }
+        self.pop_clip();
+    }
+
+    fn draw_menu(&mut self) {
+        let th = self.th;
+        let all = r(0.0, 0.0, self.w, self.h);
+        self.on(all, Act::CloseMenu);
+        let Some(m) = self.menu.take() else { return };
+        let mut w: f32 = 190.0;
+        let mut h = 12.0;
+        for i in &m.items {
+            h += if i.is_some() { 34.0 } else { 9.0 };
+            if let Some(i) = i {
+                w = w.max(self.g.width(&i.label, 13.5, Wt::Normal) + 66.0);
+            }
+        }
+        w = w.min(360.0);
+        let q = r(m.x.min(self.w - w - 8.0).max(8.0), m.y.min(self.h - h - 8.0).max(8.0), w, h);
+        self.g.shadow(q, 12.0, 16.0, 0.35);
+        self.g.round(q, 12.0, th.card);
+        self.g.stroke(q, 12.0, th.line, 1.0);
+        self.on(q, Act::Nothing);
+        // Đặt lại trước khi tính vùng nóng, vì `hot` dựa vào việc menu đang mở.
+        self.menu = Some(m);
+        let m = self.menu.as_ref().unwrap().items.iter().map(|i| i.as_ref().map(|i| (i.icon, i.label.clone(), i.act.clone(), i.danger))).collect::<Vec<_>>();
+        let mut y = q.y + 6.0;
+        for i in m {
+            let Some((icon, label, act, danger)) = i else {
+                self.g.line(q.x + 12.0, y + 4.5, q.right() - 12.0, y + 4.5, th.line, 1.0);
+                y += 9.0;
+                continue;
+            };
+            let e = r(q.x + 6.0, y, q.w - 12.0, 34.0);
+            let c = if danger { th.danger } else { th.text };
+            if self.hot(e) {
+                self.g.round(e, 7.0, if danger { th.danger.a(0.14) } else { th.hover });
+            }
+            self.g.icon(icon, r(e.x + 6.0, e.y, 24.0, e.h), 14.0, c);
+            self.g.text(&label, r(e.x + 38.0, e.y, e.w - 44.0, e.h), 13.5, Wt::Normal, Al::L, c);
+            self.on(e, act);
+            y += 34.0;
+        }
+    }
+
+    fn draw_toasts(&mut self) {
+        let th = self.th;
+        let now = Instant::now();
+        self.toasts.retain(|t| t.until > now);
+        let mut y = self.h - if self.sel.is_empty() { 66.0 } else { 122.0 };
+        let list: Vec<(bool, String, Option<(String, Act)>)> =
+            self.toasts.iter().rev().map(|t| (t.ok, t.text.clone(), t.act.clone())).collect();
+        let level = std::mem::replace(&mut self.level, 9);
+        for (ok, s, a) in list {
+            let bw = a.as_ref().map_or(0.0, |a| self.g.width(&a.0, 13.0, Wt::Semi) + 28.0);
+            let w = (self.g.width(&s, 13.5, Wt::Normal) + 62.0 + bw).min(self.w - 60.0);
+            let q = r((self.w - w) / 2.0, y, w, 44.0);
+            self.g.shadow(q, 12.0, 14.0, 0.35);
+            self.g.round(q, 12.0, C(0x222938, 1.0));
+            self.g.stroke(q, 12.0, C(0xFFFFFF, 0.08), 1.0);
+            self.on(q, Act::Nothing);
+            self.g.icon(if ok { '\u{E73E}' } else { '\u{E783}' }, r(q.x + 12.0, q.y, 24.0, q.h), 14.0, if ok { theme::DARK.ok } else { theme::DARK.danger });
+            self.g.text(&s, r(q.x + 44.0, q.y, q.w - 56.0 - bw, q.h), 13.5, Wt::Normal, Al::L, C(0xFFFFFF, 1.0));
+            if let Some((l, act)) = a {
+                let b = r(q.right() - bw - 6.0, q.y + 6.0, bw, 32.0);
+                if b.has(self.m.0, self.m.1) {
+                    self.g.round(b, 8.0, C(0xFFFFFF, 0.1));
+                }
+                self.g.text(&l, b, 13.0, Wt::Semi, Al::C, C(0x7DB2FF, 1.0));
+                self.on(b, act);
+            }
+            y -= 52.0;
+        }
+        self.level = level;
+        let _ = th;
+    }
+
+    /// Nhãn khi kéo, tiến độ mở file, gợi ý.
+    fn draw_float(&mut self) {
+        let th = self.th;
+        if let Some((_, name, d, n)) = self.opening.clone() {
+            let q = r((self.w - 340.0) / 2.0, TB + 8.0, 340.0, 46.0);
+            self.g.shadow(q, 12.0, 12.0, 0.3);
+            self.g.round(q, 12.0, th.card);
+            self.g.stroke(q, 12.0, th.line, 1.0);
+            self.g.text(&format!("{} {name}", t("Đang mở", "Opening")), r(q.x + 16.0, q.y + 4.0, q.w - 32.0, 26.0), 13.0, Wt::Normal, Al::L, th.text);
+            let b = r(q.x + 16.0, q.y + 33.0, q.w - 32.0, 4.0);
+            self.g.round(b, 2.0, th.line);
+            self.g.round(r(b.x, b.y, (b.w * d as f32 / n.max(1) as f32).max(4.0), 4.0), 2.0, th.accent);
+        }
+        if self.drag == Drag::Items {
+            let one = self.items.iter().find(|i| self.sel.contains(&i.id)).map_or(String::new(), |i| i.name.clone());
+            let s = if self.sel.len() == 1 { one } else { format!("{} {}", self.sel.len(), t("mục", "items")) };
+            let w = (self.g.width(&s, 13.0, Wt::Semi) + 28.0).min(280.0);
+            let q = r(self.m.0 + 14.0, self.m.1 + 10.0, w, 32.0);
+            self.g.shadow(q, 9.0, 10.0, 0.3);
+            self.g.round(q, 9.0, th.accent);
+            self.g.text(&s, r(q.x + 14.0, q.y, q.w - 26.0, q.h), 13.0, Wt::Semi, Al::L, C(0xFFFFFF, 1.0));
+        }
+        if let Some((q, s)) = self.tip.clone() {
+            if self.tip_at.0 != q {
+                self.tip_at = (q, Instant::now());
+            }
+            if self.tip_at.1.elapsed().as_millis() > 450 && !s.is_empty() && self.drag == Drag::None {
+                let w = (self.g.width(&s, 12.0, Wt::Normal) + 20.0).min(420.0);
+                let y = if q.bottom() + 36.0 > self.h { q.y - 34.0 } else { q.bottom() + 6.0 };
+                let b = r((q.x + q.w / 2.0 - w / 2.0).clamp(6.0, (self.w - w - 6.0).max(6.0)), y, w, 28.0);
+                self.g.shadow(b, 7.0, 8.0, 0.25);
+                self.g.round(b, 7.0, C(0x222938, 1.0));
+                self.g.text(&s, r(b.x + 10.0, b.y, b.w - 18.0, b.h), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 1.0));
+            }
+        } else {
+            self.tip_at.0 = R::default();
+        }
+    }
+}
+
+/// (năm, tháng, ngày) theo giờ địa phương.
+fn civil(ts: i64) -> (i64, u32, u32) {
+    let z = (ts + win::tz_offset()).div_euclid(86400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + (m <= 2) as i64, m, (doy - (153 * mp + 2) / 5 + 1) as u32)
+}
+fn month(ts: i64) -> (i64, u32) {
+    let c = civil(ts);
+    (c.0, c.1)
+}
+pub fn date(ts: i64) -> String {
+    let (y, m, d) = civil(ts);
+    format!("{d:02}/{m:02}/{y}")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dates() {
+        let d = |t: i64| super::civil(t - super::win::tz_offset());
+        assert_eq!(d(0), (1970, 1, 1));
+        assert_eq!(d(951_782_400), (2000, 2, 29));
+        assert_eq!(d(1_798_675_200), (2026, 12, 31));
+    }
+}
