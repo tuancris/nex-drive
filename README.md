@@ -1,153 +1,147 @@
-<p align="center"><img src="assets/nexdrive.png" alt="Logo NexDrive" width="112"></p>
+<p align="center"><img src="assets/nexdrive.png" alt="NexDrive logo" width="112"></p>
 <h1 align="center">NexDrive</h1>
-<p align="center"><strong>Biến tài khoản Telegram của bạn thành kho ảnh, video và tài liệu.</strong><br>Cài đặt, quét mã QR, dùng luôn.</p>
+<p align="center"><strong>Turn your Telegram account into a drive for photos, videos and documents.</strong><br>Install it, scan a QR code, start using it.</p>
 
 <p align="center">
-  <a href="https://github.com/tuancris/nex-drive/releases/latest"><img alt="Bản mới nhất" src="https://img.shields.io/github/v/release/tuancris/nex-drive?label=t%E1%BA%A3i%20v%E1%BB%81&color=1f6feb"></a>
-  <img alt="Windows 10 và 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-1f6feb">
-  <img alt="Viết bằng Rust" src="https://img.shields.io/badge/Rust-Win32%20%2B%20Direct2D-b7410e">
-  <a href="LICENSE"><img alt="Giấy phép Apache 2.0" src="https://img.shields.io/badge/license-Apache--2.0-2ea043"></a>
+  <a href="https://github.com/tuancris/nex-drive/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/tuancris/nex-drive?label=release&color=1f6feb"></a>
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-1f6feb">
+  <img alt="Written in Rust" src="https://img.shields.io/badge/Rust-Win32%20%2B%20Direct2D-b7410e">
+  <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-2ea043"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe"><strong>⬇ Tải NexDrive cho Windows</strong></a>
-  · <a href="#bắt-đầu-trong-1-phút">Cách dùng</a>
-  · <a href="#câu-hỏi-thường-gặp">Hỏi đáp</a>
-  · <a href="#english">English</a>
+  <a href="https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe"><strong>⬇ Download NexDrive for Windows</strong></a>
+  · <a href="#get-started-in-a-minute">Get started</a>
+  · <a href="#faq">FAQ</a>
+  · <a href="docs/README.vi.md">Tiếng Việt</a>
 </p>
 
-![Ảnh trong NexDrive, xếp theo tháng](docs/screenshots/photos.png)
+![Photos in NexDrive, grouped by month](docs/screenshots/photos.png)
 
-## Bắt đầu trong 1 phút
+## Get started in a minute
 
-1. [Tải `NexDrive-Setup.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe), mở lên và bấm **Tiến** cho tới khi xong. Không cần quyền quản trị.
-2. Trên điện thoại, mở **Telegram › Cài đặt › Thiết bị › Liên kết thiết bị**.
-3. Quét mã QR trên màn hình. Xong.
+1. [Download `NexDrive-Setup.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe), pick **English** and click **Next** until it finishes. No administrator rights needed.
+2. NexDrive opens in Vietnamese the first time. Click **English** in the bottom-right corner of the sign-in screen.
+3. On your phone, open **Telegram › Settings › Devices › Link Desktop Device** and scan the QR code. That's it.
 
-Không cần tạo tài khoản mới và **không cần `api_id` hay `api_hash`**. Nếu không quét được, bạn có thể đăng nhập bằng số điện thoại. Tài khoản bật xác minh hai bước sẽ được hỏi thêm mật khẩu Telegram.
+There is no new account to create and **no `api_id` or `api_hash` to enter**. If you can't scan the code, sign in with your phone number instead. Accounts with two-step verification are also asked for their Telegram password.
 
-Không muốn cài? Tải [`NexDrive.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.exe) và mở thẳng, chỉ một file.
+Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.exe) and run it. It is a single file.
 
 > [!NOTE]
-> File chưa được ký số nên Windows SmartScreen có thể cảnh báo. Chọn **Thông tin thêm › Vẫn chạy** nếu bạn tải từ đúng trang này. Mã SHA-256 để đối chiếu nằm trong `SHA256SUMS.txt` ở trang [Releases](https://github.com/tuancris/nex-drive/releases/latest).
+> The files are not code-signed yet, so Windows SmartScreen may warn you. If you downloaded them from this page, choose **More info › Run anyway**. SHA-256 checksums are in `SHA256SUMS.txt` on the [Releases](https://github.com/tuancris/nex-drive/releases/latest) page.
 
-## Vì sao là NexDrive
+## Why NexDrive
 
-- **Nhẹ.** Một file exe vài MB, vẽ thẳng bằng Win32 và Direct2D, không nhúng trình duyệt. Khoảng 61 MB RAM khi mở kho mẫu 25 file.
-- **Riêng tư.** App nói chuyện thẳng với Telegram. NexDrive không có máy chủ và không có tài khoản riêng.
-- **Đổi máy không mất cấu trúc.** Cây thư mục cũng nằm trên Telegram. Đăng nhập ở máy khác là kho được dựng lại.
+- **Light.** One executable of a few MB, drawn directly with Win32 and Direct2D, with no embedded browser. It uses about 61 MB of RAM with a 25-file sample library open.
+- **Private.** The app talks straight to Telegram. There is no NexDrive server and no NexDrive account.
+- **Your folders survive a new PC.** The folder tree is stored on Telegram too. Sign in on another machine and your library is rebuilt.
 
-## Tính năng
+## Features
 
 | | |
 |---|---|
-| 🗂 **Thư mục thật** | Nhiều cấp, kéo thả, đổi tên, gắn sao, thùng rác có hoàn tác |
-| 🖼 **Ảnh và video** | Xếp theo tháng, xem và phóng to trong app; video phát qua trình duyệt mà không cần tải hết |
-| 📚 **Bộ sưu tập** | Gom file từ nhiều thư mục mà không nhân đôi dữ liệu |
-| ⚡ **Truyền song song** | Một file đi nhiều phần cùng lúc, tạm dừng rồi nối tiếp cả khi đã mở lại app |
-| 📦 **File lớn** | Tự chia khi vượt giới hạn của Telegram, tải về thì tự ghép và kiểm tra bằng BLAKE3 |
-| 🔄 **Tự sao lưu** | Chọn thư mục trên máy, app đẩy file mới lên trong lúc đang mở |
-| 🔐 **Mã hoá đầu cuối** | Tuỳ chọn, cho cả tên và nội dung file mới (Argon2id, XChaCha20-Poly1305) |
-| 📱 **Gửi từ điện thoại** | Gửi file vào kênh NexDrive trong Telegram là thấy trên máy tính |
-| 🔎 **Tìm không dấu** | Gõ `da lat` vẫn ra `Đà Lạt` |
-| 🌗 **Giao diện** | Sáng, tối hoặc theo Windows; tiếng Việt và tiếng Anh |
+| 🗂 **Real folders** | Nested folders, drag and drop, rename, stars, trash with undo |
+| 🖼 **Photos and videos** | Monthly timeline, in-app viewer with zoom; videos stream in your browser without a full download |
+| 📚 **Collections** | Group files from different folders without duplicating data |
+| ⚡ **Parallel transfers** | Several parts of a file move at once; pause and resume, even after restarting the app |
+| 📦 **Large files** | Split automatically above Telegram's limit, then rejoined and verified with BLAKE3 on download |
+| 🔄 **Folder backup** | Choose folders on your PC and new files are uploaded while the app is open |
+| 🔐 **End-to-end encryption** | Optional, covers names and contents of new files (Argon2id, XChaCha20-Poly1305) |
+| 📱 **Send from your phone** | Post a file to the NexDrive channel in Telegram and it shows up on your PC |
+| 🔎 **Accent-insensitive search** | Type `da lat` to find `Đà Lạt` |
+| 🌗 **Appearance** | Light, dark or match Windows; English and Vietnamese |
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/files.png" alt="Danh sách file, giao diện sáng"></td>
-    <td><img src="docs/screenshots/dark.png" alt="Một thư mục ảnh, giao diện tối"></td>
+    <td><img src="docs/screenshots/files.png" alt="File list in the light theme"></td>
+    <td><img src="docs/screenshots/dark.png" alt="A photo folder in the dark theme"></td>
   </tr>
 </table>
 
-## Cách hoạt động
+## How it works
 
 ```mermaid
 flowchart LR
-  A[File trên máy] -->|chia phần, mã hoá nếu bật| B[NexDrive]
-  B <-->|kết nối trực tiếp| C[(Kênh riêng tư<br>trong Telegram của bạn)]
-  D[Điện thoại] -->|gửi file vào kênh| C
+  A[Files on your PC] -->|split, encrypted if enabled| B[NexDrive]
+  B <-->|direct connection| C[(Private channel<br>in your Telegram account)]
+  D[Your phone] -->|send files to the channel| C
 ```
 
-NexDrive tạo một kênh riêng tư trong tài khoản của bạn và cất mọi thứ ở đó: file, cùng nhật ký ghi lại cây thư mục. Dữ liệu trên máy chỉ là bản đọc nhanh. **Đừng xoá kênh này**, vì xoá kênh là mất kho.
+NexDrive creates one private channel in your account and keeps everything there: your files, plus a journal that records the folder tree. The data on your PC is only a fast local copy. **Do not delete this channel.** Deleting it deletes your library.
 
-Chi tiết nằm trong [tài liệu kiến trúc](docs/ARCHITECTURE.md).
+The [architecture document](docs/ARCHITECTURE.md) has the details (in Vietnamese).
 
-## Câu hỏi thường gặp
+## FAQ
 
-**Người làm NexDrive có xem được file của tôi không?**
-Không. Mỗi người đăng nhập bằng tài khoản của mình và file nằm trong kênh riêng của người đó. NexDrive không có máy chủ để gửi dữ liệu về.
+**Can the NexDrive developer see my files?**
+No. You sign in with your own account and your files stay in your own private channel. NexDrive has no server to send data to.
 
-**Telegram có đọc được không?**
-Mặc định, file nằm trên máy chủ Telegram như mọi file bạn gửi trong kênh. Nếu cần kín hơn, hãy bật mã hoá đầu cuối trong Cài đặt. Quên mật khẩu mã hoá thì không ai khôi phục được, và file đã tải lên trước khi bật vẫn chưa được mã hoá.
+**Can Telegram read them?**
+By default, files sit on Telegram's servers like anything else you post in a channel. For more privacy, turn on end-to-end encryption in Settings. Nobody can recover a forgotten encryption password, and files uploaded before you turned it on stay unencrypted.
 
-**Phiên đăng nhập lưu ở đâu?**
-Trong `%LOCALAPPDATA%\NexDrive`, được mã hoá bằng DPAPI theo tài khoản Windows. Bạn có thể đăng xuất trong app, hoặc thu hồi từ mục Thiết bị của Telegram.
+**Where is my session stored?**
+In `%LOCALAPPDATA%\NexDrive`, encrypted with DPAPI for your Windows account. You can sign out in the app or revoke the session from Telegram's Devices screen.
 
-**Tài khoản có bị khoá không?**
-Có rủi ro. Telegram theo dõi tài khoản dùng ứng dụng ngoài và có thể khoá nếu thấy lạm dụng. Hãy dùng vừa phải, và luôn giữ thêm một bản sao dữ liệu quan trọng ở nơi khác.
+**Could my account be banned?**
+There is a risk. Telegram monitors accounts that use third-party apps and may ban them for abuse. Use it reasonably, and always keep another copy of important data somewhere else.
 
-**Có bản macOS hay Linux không?**
-Chưa. macOS nằm trong kế hoạch.
+**Is there a macOS or Linux version?**
+Not yet. macOS is planned.
 
-## Phím tắt
+## Keyboard shortcuts
 
-| Phím | Việc |
+| Keys | Action |
 |---|---|
-| `Ctrl` `F` | Tìm |
-| `Ctrl` `U` / `Ctrl` `D` | Tải lên / tải xuống |
-| `Ctrl` `Shift` `N` | Thư mục mới |
-| `F2` / `Delete` | Đổi tên / đưa vào thùng rác |
-| `Enter` hoặc `Space` | Mở |
-| `F5` | Đồng bộ ngay |
+| `Ctrl` `F` | Search |
+| `Ctrl` `U` / `Ctrl` `D` | Upload / download |
+| `Ctrl` `Shift` `N` | New folder |
+| `F2` / `Delete` | Rename / move to trash |
+| `Enter` or `Space` | Open |
+| `F5` | Sync now |
 
-## Tình trạng
+## Status
 
-NexDrive đang ở bản thử nghiệm đầu tiên. Hãy bắt đầu với file không quan trọng, và [báo lỗi](https://github.com/tuancris/nex-drive/issues) nếu gặp.
+This is the first early release. Start with files you can afford to lose, and [open an issue](https://github.com/tuancris/nex-drive/issues) if something breaks.
 
-Chưa có: ký số, tự cập nhật, chạy ẩn ở khay hệ thống, nhiều tài khoản, hỗ trợ trình đọc màn hình.
+Not available yet: code signing, automatic updates, running in the system tray, multiple accounts, screen reader support.
 
-## Dành cho lập trình viên
+## For developers
 
-Cần Windows 10/11 x64, Rust 1.96 trở lên và Visual Studio Build Tools (C++). Muốn đóng gói bộ cài thì thêm NSIS 3.
+You need Windows 10/11 x64, Rust 1.96 or later and Visual Studio Build Tools (C++). Building the installer also requires NSIS 3.
 
 ```powershell
 git clone https://github.com/tuancris/nex-drive.git
 cd nex-drive
-cargo run -p nexdrive -- --demo              # kho mẫu trên máy, không cần Telegram
-cargo test                                   # không cần mạng
-cargo test -p nex-telegram -- --ignored      # bắt tay thật với máy chủ Telegram
+cargo run -p nexdrive -- --demo              # local demo library, no Telegram needed
+cargo test                                   # runs offline
+cargo test -p nex-telegram -- --ignored      # real handshake with Telegram's servers
 ```
 
-| Thư mục | Nội dung |
+| Path | Contents |
 |---|---|
-| `app/` | Cửa sổ, vẽ, giao diện, ảnh thu nhỏ, DPAPI |
-| `crates/nex-core/` | Mô hình, SQLite, đồng bộ, truyền file, mã hoá, kênh giả lập |
-| `crates/nex-telegram/` | Đăng nhập, phiên, kênh lưu trữ |
-| `installer/` | Bộ cài đặt cho Windows (NSIS) |
+| `app/` | Window, rendering, UI, thumbnails, DPAPI |
+| `crates/nex-core/` | Data model, SQLite, sync, transfers, encryption, simulated channel |
+| `crates/nex-telegram/` | Sign-in, session, storage channel |
+| `installer/` | Windows installer (NSIS) |
 
 <details>
-<summary><strong>Tự build bản có gắn khoá API</strong></summary>
+<summary><strong>Build with your own API key embedded</strong></summary>
 
-Khoá API không nằm trong mã nguồn, nên bản bạn tự build sẽ hỏi khoá ở lần mở đầu. Muốn gắn sẵn, tạo khoá của riêng bạn tại [my.telegram.org/apps](https://my.telegram.org/apps) rồi chạy:
+The API key is not in the source code, so a build you make yourself asks for one on first launch. To embed a key, create your own at [my.telegram.org/apps](https://my.telegram.org/apps) and run:
 
 ```powershell
 $env:NEXDRIVE_API_ID = "…"
 $env:NEXDRIVE_API_HASH = "…"
-powershell -ExecutionPolicy Bypass -File tools\release.ps1   # ra dist\NexDrive-Setup.exe và dist\NexDrive.exe
+powershell -ExecutionPolicy Bypass -File tools\release.ps1   # creates dist\NexDrive-Setup.exe and dist\NexDrive.exe
 ```
 
-Đừng commit hai giá trị này. Khoá đã gắn vào exe thì người rành kỹ thuật vẫn trích ra được.
+Never commit these values. A key embedded in an executable can still be extracted by someone with the right skills.
 
 </details>
 
-## English
+## License
 
-NexDrive is a lightweight native Windows app that turns your own Telegram account into a drive for photos, videos and documents. [Download `NexDrive-Setup.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe), install it, scan the QR code with Telegram on your phone, and you are in. No API key, no extra account, no NexDrive server.
+Copyright 2026 tuancris. Licensed under the [Apache License 2.0](LICENSE).
 
-It has nested folders, albums, a photo timeline, resumable parallel transfers, folder backup and optional end-to-end encryption. The interface is available in English from the sign-in screen. This is an early release, so keep another copy of anything important.
-
-## Giấy phép
-
-[Apache License 2.0](LICENSE).
-
-NexDrive là ứng dụng độc lập dùng Telegram API, không thuộc và không được Telegram bảo trợ.
+NexDrive is an independent app that uses the Telegram API. It is not affiliated with or endorsed by Telegram.
