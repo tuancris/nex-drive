@@ -1,0 +1,449 @@
+//! Kho = một kênh riêng tư của chính người dùng.
+use crate::{Tg, err};
+use async_trait::async_trait;
+use grammers_tl_types::{enums, functions as f, types};
+use nex_core::model::{WIRE_CHUNK, random_i64};
+use nex_core::remote::*;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Nằm trong phần mô tả kênh, để máy khác nhận ra kho dù kênh đã đổi tên.
+const MARK: &str = "nexdrive-vault-v1";
+
+#[derive(Clone)]
+struct Loc {
+    dc: i32,
+    file: enums::InputFileLocation,
+    thumb: Option<enums::InputFileLocation>,
+}
+
+pub struct Vault {
+    tg: Arc<Tg>,
+    id: i64,
+    hash: i64,
+    max_parts: u32,
+    locs: Mutex<HashMap<i32, Loc>>,
+}
+
+impl Vault {
+    /// Tìm kho đã có; chỉ tạo mới khi đã xem hết danh sách chat mà không thấy.
+    pub async fn open(tg: Arc<Tg>, hint: Option<(i64, i64)>) -> RResult<Vault> {
+        let mut found = None;
+        if let Some((id, hash)) = hint
+            && Self::check(&tg, id, hash).await?
+        {
+            found = Some((id, hash));
+        }
+        if found.is_none() {
+            found = Self::find(&tg).await?;
+        }
+        let (id, hash) = match found {
+            Some(v) => v,
+            None => Self::create(&tg).await?,
+        };
+        let premium = matches!(
+            tg.call(&f::users::GetUsers { id: vec![enums::InputUser::UserSelf] }).await.map_err(err)?.first(),
+            Some(enums::User::User(u)) if u.premium
+        );
+        Ok(Vault { tg, id, hash, max_parts: if premium { 8000 } else { 4000 }, locs: Default::default() })
+    }
+
+    pub fn hint(&self) -> (i64, i64) {
+        (self.id, self.hash)
+    }
+
+    async fn check(tg: &Tg, id: i64, hash: i64) -> RResult<bool> {
+        let channel = types::InputChannel { channel_id: id, access_hash: hash }.into();
+        match tg.call(&f::channels::GetFullChannel { channel }).await.map_err(err) {
+            Ok(enums::messages::ChatFull::Full(full)) => Ok(match full.full_chat {
+                enums::ChatFull::ChannelFull(c) => c.about.contains(MARK),
+                _ => false,
+            }),
+            Err(RemoteErr::Other(_)) => Ok(false), // kênh đã bị xoá hoặc rời khỏi
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn find(tg: &Tg) -> RResult<Option<(i64, i64)>> {
+        let mut seen: Vec<i64> = vec![];
+        for folder in [0, 1] {
+            let mut req = f::messages::GetDialogs {
+                exclude_pinned: false,
+                folder_id: Some(folder),
+                offset_date: 0,
+                offset_id: 0,
+                offset_peer: enums::InputPeer::Empty,
+                limit: 100,
+                hash: 0,
+            };
+            loop {
+                let (dialogs, messages, chats, users, more) = match tg.call(&req).await {
+                    Ok(enums::messages::Dialogs::Dialogs(d)) => (d.dialogs, d.messages, d.chats, d.users, false),
+                    Ok(enums::messages::Dialogs::Slice(d)) => (d.dialogs, d.messages, d.chats, d.users, true),
+                    Ok(_) => break,
+                    Err(e) => match err(e) {
+                        RemoteErr::Flood(s) if s <= 60 => {
+                            tokio::time::sleep(std::time::Duration::from_secs(s + 1)).await;
+                            continue;
+                        }
+                        e => return Err(e),
+                    },
+                };
+                for c in &chats {
+                    let enums::Chat::Channel(c) = c else { continue };
+                    let Some(hash) = c.access_hash.filter(|_| c.creator && c.broadcast && c.username.is_none()) else { continue };
+                    if seen.contains(&c.id) {
+                        continue;
+                    }
+                    seen.push(c.id);
+                    if Self::check(tg, c.id, hash).await? {
+                        return Ok(Some((c.id, hash)));
+                    }
+                }
+                let last = dialogs.iter().rev().find_map(|d| match d {
+                    enums::Dialog::Dialog(d) => Some((d.peer.clone(), d.top_message)),
+                    _ => None,
+                });
+                let Some((peer, top)) = last.filter(|_| more) else { break };
+                let date = messages.iter().find_map(|m| match m {
+                    enums::Message::Message(m) if m.id == top && m.peer_id == peer => Some(m.date),
+                    enums::Message::Service(m) if m.id == top && m.peer_id == peer => Some(m.date),
+                    _ => None,
+                });
+                let Some(date) = date else { break };
+                let next = input_peer(&peer, &chats, &users);
+                if req.offset_id == top && req.offset_peer == next {
+                    break;
+                }
+                req.offset_id = top;
+                req.offset_date = date;
+                req.offset_peer = next;
+                req.exclude_pinned = true;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn create(tg: &Tg) -> RResult<(i64, i64)> {
+        let r = tg
+            .call(&f::channels::CreateChannel {
+                broadcast: true,
+                megagroup: false,
+                for_import: false,
+                forum: false,
+                title: "NexDrive".into(),
+                about: format!("Kho dữ liệu của NexDrive. Đừng xoá kênh này. / NexDrive storage, do not delete. {MARK}"),
+                geo_point: None,
+                address: None,
+                ttl_period: None,
+            })
+            .await
+            .map_err(err)?;
+        let chats = match r {
+            enums::Updates::Updates(u) => u.chats,
+            enums::Updates::Combined(u) => u.chats,
+            _ => vec![],
+        };
+        chats
+            .into_iter()
+            .find_map(|c| match c {
+                enums::Chat::Channel(c) => Some((c.id, c.access_hash?)),
+                _ => None,
+            })
+            .ok_or_else(|| RemoteErr::Other("createChannel".into()))
+    }
+
+    fn peer(&self) -> enums::InputPeer {
+        types::InputPeerChannel { channel_id: self.id, access_hash: self.hash }.into()
+    }
+    fn channel(&self) -> enums::InputChannel {
+        types::InputChannel { channel_id: self.id, access_hash: self.hash }.into()
+    }
+
+    fn convert(&self, m: enums::Message) -> RemoteMsg {
+        match m {
+            enums::Message::Message(m) => {
+                let mut file = None;
+                if let Some((name, size, loc)) = m.media.and_then(|x| media(x, m.id)) {
+                    file = Some((name, size));
+                    let mut l = self.locs.lock();
+                    if l.len() > 5000 {
+                        l.clear();
+                    }
+                    l.insert(m.id, loc);
+                }
+                RemoteMsg { id: m.id, date: m.date as i64, text: m.message, file }
+            }
+            enums::Message::Service(m) => RemoteMsg { id: m.id, date: m.date as i64, text: String::new(), file: None },
+            enums::Message::Empty(m) => RemoteMsg { id: m.id, date: 0, text: String::new(), file: None },
+        }
+    }
+
+    async fn loc(&self, msg: i32, fresh: bool) -> RResult<Loc> {
+        if !fresh && let Some(l) = self.locs.lock().get(&msg) {
+            return Ok(l.clone());
+        }
+        self.locs.lock().remove(&msg);
+        let id = vec![types::InputMessageId { id: msg }.into()];
+        let r = self.tg.call(&f::channels::GetMessages { channel: self.channel(), id }).await.map_err(err)?;
+        for m in list(r) {
+            self.convert(m);
+        }
+        self.locs.lock().get(&msg).cloned().ok_or(RemoteErr::NotFound)
+    }
+
+    async fn get(&self, msg: i32, offset: u64, thumb: bool) -> RResult<Option<Vec<u8>>> {
+        let mut dc = None;
+        let mut fresh = false;
+        for _ in 0..4 {
+            let l = self.loc(msg, fresh).await?;
+            let Some(location) = (if thumb { l.thumb } else { Some(l.file) }) else { return Ok(None) };
+            let req = f::upload::GetFile {
+                precise: false,
+                cdn_supported: false,
+                location,
+                offset: offset as i64,
+                limit: WIRE_CHUNK as i32,
+            };
+            match self.tg.bulk(dc.unwrap_or(l.dc), &req).await {
+                Ok(enums::upload::File::File(f)) => return Ok(Some(f.bytes)),
+                Ok(_) => return Err(RemoteErr::Other("CDN".into())),
+                // file_reference hết hạn: lấy lại message để có cái mới.
+                Err(e) if e.is("FILE_REFERENCE_*") => fresh = true,
+                Err(grammers_mtsender::InvocationError::Rpc(e)) if e.code == 303 && e.value.is_some() => {
+                    dc = e.value.map(|v| v as i32)
+                }
+                Err(e) => return Err(err(e)),
+            }
+        }
+        Err(RemoteErr::Net("getFile".into()))
+    }
+}
+
+fn input_peer(p: &enums::Peer, chats: &[enums::Chat], users: &[enums::User]) -> enums::InputPeer {
+    match p {
+        enums::Peer::User(u) => users.iter().find_map(|x| match x {
+            enums::User::User(x) if x.id == u.user_id => {
+                Some(types::InputPeerUser { user_id: x.id, access_hash: x.access_hash.unwrap_or(0) }.into())
+            }
+            _ => None,
+        }),
+        enums::Peer::Chat(c) => Some(types::InputPeerChat { chat_id: c.chat_id }.into()),
+        enums::Peer::Channel(c) => chats.iter().find_map(|x| match x {
+            enums::Chat::Channel(x) if x.id == c.channel_id => {
+                Some(types::InputPeerChannel { channel_id: x.id, access_hash: x.access_hash.unwrap_or(0) }.into())
+            }
+            _ => None,
+        }),
+    }
+    .unwrap_or(enums::InputPeer::Empty)
+}
+
+fn list(m: enums::messages::Messages) -> Vec<enums::Message> {
+    use enums::messages::Messages::*;
+    match m {
+        Messages(m) => m.messages,
+        Slice(m) => m.messages,
+        ChannelMessages(m) => m.messages,
+        NotModified(_) => vec![],
+    }
+}
+
+/// Kích thước ảnh lớn nhất còn tải được: (loại, byte).
+fn largest(sizes: &[enums::PhotoSize]) -> Option<(String, u64)> {
+    sizes
+        .iter()
+        .filter_map(|s| match s {
+            enums::PhotoSize::Size(s) => Some((s.r#type.clone(), s.size as u64)),
+            enums::PhotoSize::Progressive(s) => Some((s.r#type.clone(), s.sizes.iter().max().copied()? as u64)),
+            _ => None,
+        })
+        .max_by_key(|s| s.1)
+}
+
+fn media(m: enums::MessageMedia, msg: i32) -> Option<(String, u64, Loc)> {
+    match m {
+        enums::MessageMedia::Document(m) => {
+            let Some(enums::Document::Document(d)) = m.document else { return None };
+            let name = d.attributes.iter().find_map(|a| match a {
+                enums::DocumentAttribute::Filename(n) => Some(n.file_name.clone()),
+                _ => None,
+            });
+            let ext = d.mime_type.rsplit('/').next().unwrap_or("bin").to_string();
+            let at = |thumb_size: String| {
+                enums::InputFileLocation::from(types::InputDocumentFileLocation {
+                    id: d.id,
+                    access_hash: d.access_hash,
+                    file_reference: d.file_reference.clone(),
+                    thumb_size,
+                })
+            };
+            let thumb = d.thumbs.as_deref().and_then(largest).map(|s| at(s.0));
+            Some((name.unwrap_or_else(|| format!("telegram-{msg}.{ext}")), d.size as u64, Loc { dc: d.dc_id, file: at(String::new()), thumb }))
+        }
+        enums::MessageMedia::Photo(m) => {
+            let Some(enums::Photo::Photo(p)) = m.photo else { return None };
+            let (kind, size) = largest(&p.sizes)?;
+            let at = |thumb_size: String| {
+                enums::InputFileLocation::from(types::InputPhotoFileLocation {
+                    id: p.id,
+                    access_hash: p.access_hash,
+                    file_reference: p.file_reference.clone(),
+                    thumb_size,
+                })
+            };
+            let small = p.sizes.iter().any(|s| matches!(s, enums::PhotoSize::Size(s) if s.r#type == "m"));
+            Some((format!("telegram-{msg}.jpg"), size, Loc { dc: p.dc_id, file: at(kind), thumb: small.then(|| at("m".into())) }))
+        }
+        _ => None,
+    }
+}
+
+fn new_id(u: &enums::Updates, rid: i64) -> Option<i32> {
+    let ups = match u {
+        enums::Updates::Updates(u) => &u.updates,
+        enums::Updates::Combined(u) => &u.updates,
+        enums::Updates::UpdateShortSentMessage(u) => return Some(u.id),
+        _ => return None,
+    };
+    ups.iter().find_map(|u| match u {
+        enums::Update::MessageId(m) if m.random_id == rid => Some(m.id),
+        _ => None,
+    })
+}
+
+#[async_trait]
+impl Remote for Vault {
+    async fn history(&self, min_id: i32, before: i32) -> RResult<Vec<RemoteMsg>> {
+        let r = self
+            .tg
+            .call(&f::messages::GetHistory {
+                peer: self.peer(),
+                offset_id: before,
+                offset_date: 0,
+                add_offset: 0,
+                limit: 100,
+                max_id: 0,
+                min_id,
+                hash: 0,
+            })
+            .await
+            .map_err(err)?;
+        Ok(list(r).into_iter().map(|m| self.convert(m)).collect())
+    }
+
+    async fn send_text(&self, text: &str, random_id: i64) -> RResult<()> {
+        let req = f::messages::SendMessage {
+            no_webpage: true,
+            silent: true,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer: self.peer(),
+            reply_to: None,
+            message: text.into(),
+            random_id,
+            reply_markup: None,
+            entities: None,
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+            rich_message: None,
+        };
+        self.tg.call(&req).await.map(|_| ()).map_err(err)
+    }
+
+    async fn save_part(&self, file_id: i64, file_part: i32, total: i32, big: bool, bytes: Vec<u8>) -> RResult<()> {
+        let home = self.tg.home();
+        let ok = if big {
+            self.tg.bulk(home, &f::upload::SaveBigFilePart { file_id, file_part, file_total_parts: total, bytes }).await
+        } else {
+            self.tg.bulk(home, &f::upload::SaveFilePart { file_id, file_part, bytes }).await
+        };
+        if ok.map_err(err)? { Ok(()) } else { Err(RemoteErr::Net("saveFilePart".into())) }
+    }
+
+    async fn send_file(&self, up: &Uploaded, caption: &str, thumb: Option<Vec<u8>>, random_id: i64) -> RResult<i32> {
+        let thumb = match thumb {
+            Some(t) if t.len() < 200 << 10 => {
+                let id = random_i64();
+                self.save_part(id, 0, 1, false, t).await?;
+                Some(types::InputFile { id, parts: 1, name: "t.jpg".into(), md5_checksum: String::new() }.into())
+            }
+            _ => None,
+        };
+        let (id, parts, name) = (up.file_id, up.parts, up.name.clone());
+        let file = if up.big {
+            types::InputFileBig { id, parts, name }.into()
+        } else {
+            types::InputFile { id, parts, name, md5_checksum: String::new() }.into()
+        };
+        let media = types::InputMediaUploadedDocument {
+            nosound_video: false,
+            force_file: true, // giữ nguyên từng byte, không để Telegram nén lại
+            spoiler: false,
+            file,
+            thumb,
+            mime_type: up.mime.clone(),
+            attributes: vec![types::DocumentAttributeFilename { file_name: up.name.clone() }.into()],
+            stickers: None,
+            video_cover: None,
+            video_timestamp: None,
+            ttl_seconds: None,
+        };
+        let req = f::messages::SendMedia {
+            silent: true,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer: self.peer(),
+            reply_to: None,
+            media: media.into(),
+            message: caption.into(),
+            random_id,
+            reply_markup: None,
+            entities: None,
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+        };
+        let r = self.tg.call(&req).await.map_err(err)?;
+        // Không thấy ID trong phản hồi thì coi như đã gửi; lần đồng bộ tới sẽ thấy message.
+        new_id(&r, random_id).ok_or(RemoteErr::Duplicate)
+    }
+
+    async fn read(&self, msg: i32, offset: u64) -> RResult<Vec<u8>> {
+        self.get(msg, offset, false).await?.ok_or(RemoteErr::NotFound)
+    }
+    async fn thumb(&self, msg: i32) -> RResult<Option<Vec<u8>>> {
+        self.get(msg, 0, true).await
+    }
+
+    async fn delete(&self, msgs: &[i32]) -> RResult<()> {
+        let r = self.tg.call(&f::channels::DeleteMessages { channel: self.channel(), id: msgs.to_vec() }).await;
+        r.map(|_| ()).map_err(err)
+    }
+    fn max_parts(&self) -> u32 {
+        self.max_parts
+    }
+    async fn logout(&self) {
+        let _ = self.tg.call(&f::auth::LogOut {}).await;
+        self.tg.session.forget();
+        self.tg.close();
+    }
+}

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+nex-core = { path = "crates/nex-core" }
+nex-telegram = { path = "crates/nex-telegram" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+blake3 = "1"
+parking_lot = "0.12"
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Argon2/BLAKE3 không tối ưu thì test chậm hàng chục lần.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -1,0 +1,19 @@
+[package]
+name = "nex-telegram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nex-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+async-trait = "0.1"
+base64 = "0.22"
+grammers-client = { version = "0.12", default-features = false }
+grammers-session = { version = "0.12", default-features = false }
+grammers-mtsender = "0.12"
+grammers-tl-types = "0.12"

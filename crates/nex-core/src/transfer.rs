@@ -1,0 +1,385 @@
+//! Hàng đợi tải lên/tải xuống: song song trong từng file, nối tiếp được, kiểm tra toàn vẹn.
+use crate::engine::{Inner, Live, free_path, mtime};
+use crate::lang::t;
+use crate::model::*;
+use crate::remote::*;
+use crate::store::{FileInfo, TPart, TRow};
+use anyhow::{Result, anyhow, bail};
+use std::collections::HashSet;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::task::JoinSet;
+
+const PARALLEL_FILES: usize = 3;
+const PARALLEL_PARTS: usize = 8;
+
+fn bit(b: &[u8], i: usize) -> bool {
+    b.get(i / 8).is_some_and(|x| x & (1 << (i % 8)) != 0)
+}
+fn set(b: &mut [u8], i: usize) {
+    b[i / 8] |= 1 << (i % 8);
+}
+
+pub(crate) fn part_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".nxpart");
+    s.into()
+}
+
+fn read_at(f: &File, off: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0; len];
+    let mut n = 0;
+    while n < len {
+        #[cfg(windows)]
+        let r = std::os::windows::fs::FileExt::seek_read(f, &mut buf[n..], off + n as u64)?;
+        #[cfg(unix)]
+        let r = std::os::unix::fs::FileExt::read_at(f, &mut buf[n..], off + n as u64)?;
+        if r == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        n += r;
+    }
+    Ok(buf)
+}
+fn write_at(f: &File, mut data: &[u8], mut off: u64) -> std::io::Result<()> {
+    while !data.is_empty() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(f, data, off)?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(f, data, off)?;
+        data = &data[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
+async fn hash_file(p: PathBuf) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let mut h = blake3::Hasher::new();
+        h.update_reader(File::open(p)?)?;
+        Ok(h.finalize().to_hex().to_string())
+    })
+    .await?
+}
+
+fn changed_err() -> anyhow::Error {
+    anyhow!("{}", t("File gốc thay đổi trong lúc tải lên, hãy thử lại", "The source file changed during upload, retry"))
+}
+
+impl Inner {
+    pub(crate) async fn schedule(self: &Arc<Self>) {
+        let mut set: JoinSet<()> = JoinSet::new();
+        loop {
+            while set.len() < PARALLEL_FILES {
+                let Ok(Some(row)) = self.store.next_transfer() else { break };
+                let id = row.id;
+                let me = self.clone();
+                self.live.lock().insert(id, Live::default());
+                let h = set.spawn(async move {
+                    let up = row.up;
+                    let r = if up { me.upload(row).await } else { me.download(row).await };
+                    let (st, err) = match r {
+                        Ok(()) => (TState::Done, String::new()),
+                        Err(e) => (TState::Failed, e.to_string()),
+                    };
+                    let _ = me.store.set_tstate(Some(id), &[TState::Running], st, &err);
+                    if up && st == TState::Done {
+                        me.changed();
+                    }
+                });
+                self.running.lock().insert(id, h);
+                // Lệnh tạm dừng có thể đã đến giữa lúc lấy việc và lúc đăng ký.
+                self.transfers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            tokio::select! {
+                _ = self.work.notified() => {}
+                Some(_) = set.join_next(), if !set.is_empty() => {}
+            }
+            let mut run = self.running.lock();
+            run.retain(|_, h| !h.is_finished());
+            self.live.lock().retain(|id, _| run.contains_key(id));
+            drop(run);
+            self.transfers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn progress(&self, id: i64, done: u64) {
+        if let Some(l) = self.live.lock().get_mut(&id) {
+            l.done = done;
+        }
+    }
+
+    async fn upload(self: &Arc<Self>, mut row: TRow) -> Result<()> {
+        let path = PathBuf::from(&row.path);
+        let md = tokio::fs::metadata(&path).await.map_err(|e| anyhow!("{}: {e}", t("Không đọc được file", "Cannot read file")))?;
+        let (size, mt) = (md.len(), mtime(&md));
+        if size == 0 {
+            bail!("{}", t("File rỗng, Telegram không nhận", "Empty file: Telegram does not accept it"));
+        }
+        let encrypt = self.store.key_info()?.is_some();
+        // Nội dung đổi thì phải đổi ID, vì khoá mã hoá sinh từ ID.
+        if row.node.is_empty() || row.size != size || row.mtime != mt || row.hash.is_empty() || row.enc != encrypt {
+            self.store.clear_tparts(row.id)?;
+            row.hash = hash_file(path.clone()).await?;
+            row.node = new_id();
+            row.size = size;
+            row.mtime = mt;
+            row.enc = encrypt;
+            self.store.save_transfer(&row)?;
+        }
+        if !self.store.folder_ok(&row.parent)? {
+            row.parent.clear();
+        }
+        let old = self.store.find_child(&row.parent, &row.name, false)?;
+        if let Some(o) = &old
+            && self.store.hash_of(o)? == row.hash
+        {
+            self.store.set_tdone(row.id, size)?;
+            self.mark_backup(&row)?;
+            return Ok(()); // đã có đúng file này ở đúng chỗ
+        }
+        if old.is_some() && !row.replace {
+            row.name = self.store.free_name(&row.parent, &row.name)?;
+        }
+        // Thư mục cha phải có trong nhật ký trước file, để máy khác luôn thấy cha trước con.
+        self.push().await?;
+
+        let cipher = self.cipher(&row.node, row.enc)?.map(Arc::new);
+        let file = Arc::new(File::open(&path)?);
+        let chunk = plain_chunk(row.enc);
+        let total = size.div_ceil(chunk);
+        let per_vol = self.remote.max_parts() as u64;
+        let vols = total.div_ceil(per_vol) as u32;
+        let me = self.clone();
+        let p2 = path.clone();
+        let thumb = if matches!(Cat::of(&row.name), Cat::Image | Cat::Video | Cat::Doc) {
+            tokio::task::spawn_blocking(move || (me.hooks.thumb)(&p2)).await?
+        } else {
+            None
+        };
+        if let Some(j) = &thumb {
+            self.put_thumb(&row.node, j);
+        }
+        let now_ts = now();
+        let mut done_bytes = 0;
+        let mut sent = vec![];
+        let mut resets = 0;
+        let mut v = 0;
+        while v < vols {
+            let first = v as u64 * per_vol;
+            let n = (total - first).min(per_vol) as usize;
+            let plain: u64 = (size - first * chunk).min(n as u64 * chunk);
+            let wire = plain + if row.enc { n as u64 * TAG } else { 0 };
+            let fresh = || TPart { file_id: random_i64(), rid: random_i64(), bits: vec![0; n.div_ceil(8)], msg: 0 };
+            let mut st = self.store.tpart(row.id, v)?.filter(|p| p.bits.len() == n.div_ceil(8)).unwrap_or_else(fresh);
+            if st.msg == 0 {
+                let big = wire > 10 << 20;
+                let len_of = move |i: usize| chunk.min(size - (first + i as u64) * chunk);
+                let mut todo = (0..n).filter(|i| !bit(&st.bits, *i)).collect::<Vec<_>>().into_iter();
+                let mut vol_done: u64 = (0..n).filter(|i| bit(&st.bits, *i)).map(len_of).sum();
+                self.progress(row.id, done_bytes + vol_done);
+                let mut js: JoinSet<Result<usize>> = JoinSet::new();
+                loop {
+                    while js.len() < PARALLEL_PARTS {
+                        let Some(i) = todo.next() else { break };
+                        let (me, file, cipher, fid) = (self.clone(), file.clone(), cipher.clone(), st.file_id);
+                        js.spawn(async move {
+                            let abs = first + i as u64;
+                            let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                                let b = read_at(&file, abs * chunk, len_of(i) as usize)?;
+                                Ok(match cipher {
+                                    Some(c) => c.seal(abs, &b),
+                                    None => b,
+                                })
+                            })
+                            .await??;
+                            me.call(|| me.remote.save_part(fid, i as i32, n as i32, big, buf.clone())).await?;
+                            Ok(i)
+                        });
+                    }
+                    let Some(r) = js.join_next().await else { break };
+                    let i = r??;
+                    set(&mut st.bits, i);
+                    self.store.save_tpart(row.id, v, &st)?;
+                    vol_done += len_of(i);
+                    self.progress(row.id, done_bytes + vol_done);
+                    self.store.set_tdone(row.id, done_bytes + vol_done)?;
+                }
+                let md = tokio::fs::metadata(&path).await?;
+                if md.len() != size || mtime(&md) != mt {
+                    return Err(changed_err());
+                }
+                let meta = FileMeta { i: v, ..self.meta_of(&row, now_ts, vols) };
+                let base = if row.enc { format!("{}.nxe", row.node) } else { row.name.clone() };
+                let up = Uploaded {
+                    file_id: st.file_id,
+                    parts: n as i32,
+                    big,
+                    name: if vols > 1 { format!("{base}.{:03}", v + 1) } else { base },
+                    mime: if row.enc || vols > 1 { "application/octet-stream" } else { mime(&row.name) }.into(),
+                };
+                let cap = self.caption(&meta)?;
+                let th = if row.enc || v > 0 { None } else { thumb.clone() };
+                match self.call(|| self.remote.send_file(&up, &cap, th.clone(), st.rid)).await {
+                    Ok(m) => st.msg = m,
+                    Err(RemoteErr::PartsExpired) if resets < 2 => {
+                        resets += 1;
+                        self.store.save_tpart(row.id, v, &fresh())?;
+                        continue;
+                    }
+                    // Đã gửi thành công trước khi rớt mạng: lần đồng bộ tới sẽ thấy message đó.
+                    Err(RemoteErr::Duplicate) => st.msg = -1,
+                    Err(e) => return Err(e.into()),
+                }
+                self.store.save_tpart(row.id, v, &st)?;
+            }
+            done_bytes += plain;
+            self.progress(row.id, done_bytes);
+            sent.push((st.msg, wire));
+            v += 1;
+        }
+        self.store.set_tdone(row.id, size)?;
+        if sent.iter().all(|s| s.0 > 0) {
+            self.store.add_file(&self.meta_of(&row, now_ts, vols), &sent)?;
+        }
+        if let Some(o) = old.filter(|_| row.replace) {
+            self.commit(vec![Op::Trash { ids: vec![o], ts: now() }])?;
+        }
+        self.mark_backup(&row)?;
+        self.sync_now.notify_one();
+        Ok(())
+    }
+
+    fn meta_of(&self, r: &TRow, ts: i64, n: u32) -> FileMeta {
+        FileMeta {
+            id: r.node.clone(),
+            name: r.name.clone(),
+            parent: r.parent.clone(),
+            size: r.size,
+            mtime: r.mtime,
+            ts,
+            hash: r.hash.clone(),
+            enc: r.enc,
+            i: 0,
+            n,
+        }
+    }
+
+    fn mark_backup(&self, r: &TRow) -> Result<()> {
+        for b in self.store.backups()? {
+            if Path::new(&r.path).starts_with(&b.path) {
+                self.store.backup_mark(b.id, &r.path, r.size, r.mtime)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn download(self: &Arc<Self>, row: TRow) -> Result<()> {
+        let mut dest = PathBuf::from(&row.path);
+        let id = row.id;
+        let state = self.store.tpart(id, 0)?.map(|p| p.bits);
+        let me = self.clone();
+        let me2 = self.clone();
+        let tmp = part_path(&dest);
+        self.fetch_parts(
+            &row.node,
+            &tmp,
+            state,
+            move |d| {
+                me.progress(id, d);
+            },
+            move |bits, d| {
+                let p = TPart { file_id: 0, rid: 0, bits: bits.to_vec(), msg: 0 };
+                me2.store.save_tpart(id, 0, &p)?;
+                me2.store.set_tdone(id, d)
+            },
+        )
+        .await?;
+        if dest.exists() {
+            dest = free_path(&dest, &HashSet::new());
+        }
+        tokio::fs::rename(&tmp, &dest).await?;
+        Ok(())
+    }
+
+    /// Tải trọn một file tới `dest` mà không qua hàng đợi (xem trước, mở nhanh).
+    pub(crate) async fn fetch_to(self: &Arc<Self>, node: &str, dest: &Path, progress: impl Fn(u64)) -> Result<()> {
+        let tmp = part_path(dest);
+        self.fetch_parts(node, &tmp, None, progress, |_, _| Ok(())).await?;
+        tokio::fs::rename(&tmp, dest).await?;
+        Ok(())
+    }
+
+    async fn fetch_parts(
+        self: &Arc<Self>,
+        node: &str,
+        tmp: &Path,
+        bits: Option<Vec<u8>>,
+        progress: impl Fn(u64),
+        save: impl Fn(&[u8], u64) -> Result<()>,
+    ) -> Result<()> {
+        let info = self.store.file(node)?.ok_or(RemoteErr::NotFound)?;
+        if !info.complete {
+            bail!("{}", t("File chưa tải lên đủ các phần", "Some parts of this file are missing"));
+        }
+        let info = Arc::new(info);
+        let (size, chunk) = (info.item.size, plain_chunk(info.item.enc));
+        let n = size.div_ceil(chunk) as usize;
+        let mut bits = bits.filter(|b| b.len() == n.div_ceil(8) && tmp.exists()).unwrap_or_else(|| vec![0; n.div_ceil(8)]);
+        let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(tmp)?;
+        file.set_len(size)?;
+        let file = Arc::new(file);
+        let len_of = move |i: usize| chunk.min(size - i as u64 * chunk);
+        let mut done: u64 = (0..n).filter(|i| bit(&bits, *i)).map(len_of).sum();
+        progress(done);
+        let mut todo = (0..n).filter(|i| !bit(&bits, *i)).collect::<Vec<_>>().into_iter();
+        let mut js: JoinSet<Result<usize>> = JoinSet::new();
+        loop {
+            while js.len() < PARALLEL_PARTS {
+                let Some(i) = todo.next() else { break };
+                let (me, info, file) = (self.clone(), info.clone(), file.clone());
+                js.spawn(async move {
+                    let b = me.read_chunk(&info, i as u64).await?;
+                    if b.len() as u64 != len_of(i) {
+                        bail!("{}", t("Dữ liệu tải về bị thiếu", "Downloaded data is short"));
+                    }
+                    tokio::task::spawn_blocking(move || write_at(&file, &b, i as u64 * chunk)).await??;
+                    Ok(i)
+                });
+            }
+            let Some(r) = js.join_next().await else { break };
+            let i = r??;
+            set(&mut bits, i);
+            done += len_of(i);
+            save(&bits, done)?;
+            progress(done);
+        }
+        drop(file);
+        if !info.hash.is_empty() && hash_file(tmp.into()).await? != info.hash {
+            save(&vec![0; n.div_ceil(8)], 0)?;
+            let _ = std::fs::remove_file(tmp);
+            bail!("{}", t("Sai mã kiểm tra, hãy tải lại", "Checksum mismatch, download again"));
+        }
+        Ok(())
+    }
+
+    /// Một phần đã giải mã, đánh số liên tục qua mọi tập của file.
+    pub(crate) async fn read_chunk(&self, f: &FileInfo, idx: u64) -> Result<Vec<u8>> {
+        let mut i = idx;
+        for v in &f.vols {
+            let n = v.size.div_ceil(WIRE_CHUNK);
+            if i < n {
+                let b = self.call(|| self.remote.read(v.msg, i * WIRE_CHUNK)).await?;
+                return match self.cipher(&f.item.id, f.item.enc)? {
+                    Some(c) => c
+                        .open(idx, &b)
+                        .ok_or_else(|| anyhow!("{}", t("Không giải mã được dữ liệu", "Cannot decrypt this data"))),
+                    None => Ok(b),
+                };
+            }
+            i -= n;
+        }
+        Err(RemoteErr::NotFound.into())
+    }
+}
