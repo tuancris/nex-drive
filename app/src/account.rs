@@ -1,4 +1,5 @@
 //! Configuration, sign-in and engine startup. Runs on tokio and reports to the UI through the [`Post`] queue.
+use crate::doc::{self, Doc};
 use crate::gfx::Pixels;
 use crate::media;
 use anyhow::Result;
@@ -20,7 +21,9 @@ pub const WM_WAKE: u32 = WM_APP + 1;
 pub enum Msg {
     Core(Event),
     Thumb(Id, Option<Pixels>),
-    Preview(Id, Result<Pixels, String>),
+    Preview(Id, Result<Doc, String>),
+    /// A page of the PDF on screen: number and width in pixels.
+    Page(Id, usize, u32, Option<Pixels>),
     Connecting,
     Login(LoginOut),
     Ready(Arc<Engine>, Saved),
@@ -182,13 +185,18 @@ fn hooks(post: Post) -> Hooks {
             }
             Event::Ready { id, purpose: Purpose::Preview, path } => {
                 let post = post.clone();
-                std::thread::spawn(move || {
-                    let px = path.and_then(|p| {
-                        media::decode(&p, 4096)
-                            .ok_or_else(|| nex_core::lang::t("Windows không đọc được định dạng này", "Windows cannot decode this format").to_string())
+                let read = move || {
+                    let (p2, i2) = (post.clone(), id.clone());
+                    // A damaged file must not take the app down with it.
+                    let d = path.and_then(|p| {
+                        let page = move |n, w, px| p2.send(Msg::Page(i2.clone(), n, w, px));
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc::load(&p, page)))
+                            .unwrap_or_else(|_| Err(nex_core::lang::t("Không đọc được file này", "This file cannot be read").into()))
                     });
-                    post.send(Msg::Preview(id, px));
-                });
+                    post.send(Msg::Preview(id, d));
+                };
+                // Deeply nested documents need more stack than the default.
+                let _ = std::thread::Builder::new().stack_size(16 << 20).spawn(read);
             }
             e => post.send(Msg::Core(e)),
         }),

@@ -3,7 +3,10 @@ use crate::a11y::Stop;
 use crate::account::{self, Config, DEMO, Msg, Post, Saved, Who};
 use crate::edit::Edit;
 use crate::gfx::*;
-use crate::theme::{self, Theme, cat_style};
+use crate::doc::Doc;
+use crate::docview::DocView;
+use crate::icons;
+use crate::theme::{self, Theme, tint};
 use crate::update;
 use crate::win;
 use accesskit::Role;
@@ -90,6 +93,9 @@ pub enum Act {
     ViewerOpen,
     ViewerPlay,
     ViewerArea,
+    ViewerZoom(bool),
+    ViewerSheet(usize),
+    ViewerBar,
     LoginPhone,
     LoginQr,
     LoginGo,
@@ -167,6 +173,7 @@ pub fn md(icon: char, label: &str, act: Act) -> Option<MenuItem> {
 pub struct Viewer {
     pub item: Item,
     pub bmp: Option<ID2D1Bitmap>,
+    pub doc: Option<DocView>,
     pub err: Option<String>,
     pub prog: (u64, u64),
     pub zoom: f32,
@@ -178,6 +185,11 @@ struct Toast {
     text: String,
     until: Instant,
     act: Option<(String, Act)>,
+}
+
+/// Opens in the viewer rather than in another program.
+fn shown(it: &Item) -> bool {
+    matches!(it.cat, Cat::Video | Cat::Audio) || crate::doc::supported(it)
 }
 
 pub enum Thumb {
@@ -212,6 +224,8 @@ enum Drag {
     Band { x: f32, y: f32 },
     Bar { grab: f32 },
     Pan { px: f32, py: f32 },
+    /// Scrollbar of the open document.
+    DocBar { grab: f32 },
     Text(Field),
 }
 
@@ -593,7 +607,7 @@ impl Ui {
                         self.activate(id);
                     }
                 }
-                Msg::Thumb(..) | Msg::Preview(..) if !here => {}
+                Msg::Thumb(..) | Msg::Preview(..) | Msg::Page(..) if !here => {}
                 Msg::Thumb(id, p) => {
                     let t = p.and_then(|p| self.g.bitmap(&p)).map_or(Thumb::No, Thumb::Yes);
                     self.thumbs.insert(id, (t, self.frame));
@@ -601,9 +615,15 @@ impl Ui {
                 Msg::Preview(id, p) => {
                     if let Some(v) = self.viewer.as_mut().filter(|v| v.item.id == id) {
                         match p {
-                            Ok(p) => v.bmp = self.g.bitmap(&p),
+                            Ok(Doc::Image(p)) => v.bmp = self.g.bitmap(&p),
+                            Ok(d) => v.doc = Some(DocView::new(d)),
                             Err(e) => v.err = Some(e),
                         }
+                    }
+                }
+                Msg::Page(id, n, w, px) => {
+                    if let Some(d) = self.viewer.as_mut().filter(|v| v.item.id == id).and_then(|v| v.doc.as_mut()) {
+                        d.page(&self.g, n, w, px);
                     }
                 }
                 Msg::Core(e) => {
@@ -899,7 +919,7 @@ impl Ui {
         }
         let ids = self.targets();
         match a {
-            Act::Nothing | Act::Scroll | Act::Item(_) | Act::Blank | Act::ViewerArea | Act::CloseMenu => {}
+            Act::Nothing | Act::Scroll | Act::Item(_) | Act::Blank | Act::ViewerArea | Act::ViewerBar | Act::CloseMenu => {}
             Act::Min => win::show(self.hwnd, win::Show::Min),
             Act::Max => win::show(self.hwnd, win::Show::Toggle),
             Act::Close => win::close(self.hwnd),
@@ -1164,6 +1184,16 @@ impl Ui {
             Act::Ok => self.submit(),
             Act::ViewerClose => self.viewer = None,
             Act::ViewerStep(d) => self.step_viewer(d),
+            Act::ViewerZoom(more) => {
+                if let Some(d) = self.viewer.as_mut().and_then(|v| v.doc.as_mut()) {
+                    d.zoom_by(if more { 1.2 } else { 1.0 / 1.2 });
+                }
+            }
+            Act::ViewerSheet(i) => {
+                if let Some(d) = self.viewer.as_mut().and_then(|v| v.doc.as_mut()) {
+                    d.set_sheet(i);
+                }
+            }
             Act::ViewerOpen => {
                 if let Some(v) = &self.viewer {
                     self.opening = Some((v.item.id.clone(), v.item.name.clone(), 0, v.item.size));
@@ -1348,7 +1378,7 @@ impl Ui {
         }
         match it.cat {
             Cat::Folder => self.go(View::Folder(it.id)),
-            Cat::Image | Cat::Video | Cat::Audio => self.view_item(it),
+            _ if shown(&it) => self.view_item(it),
             _ => {
                 self.opening = Some((it.id.clone(), it.name.clone(), 0, it.size));
                 self.send(Cmd::Fetch { id: it.id, purpose: Purpose::Open });
@@ -1356,11 +1386,11 @@ impl Ui {
         }
     }
     fn view_item(&mut self, it: Item) {
-        if it.cat == Cat::Image {
+        if crate::doc::supported(&it) {
             self.send(Cmd::Fetch { id: it.id.clone(), purpose: Purpose::Preview });
         }
         self.focus = Field::None;
-        self.viewer = Some(Viewer { bmp: None, err: None, prog: (0, it.size), zoom: 1.0, pan: (0.0, 0.0), item: it });
+        self.viewer = Some(Viewer { bmp: None, doc: None, err: None, prog: (0, it.size), zoom: 1.0, pan: (0.0, 0.0), item: it });
     }
     fn step_viewer(&mut self, d: i32) {
         let Some(v) = &self.viewer else { return };
@@ -1368,7 +1398,7 @@ impl Ui {
         loop {
             i += d;
             let Some(it) = usize::try_from(i).ok().and_then(|i| self.items.get(i)) else { return };
-            if matches!(it.cat, Cat::Image | Cat::Video | Cat::Audio) {
+            if shown(it) {
                 let it = it.clone();
                 self.sel = HashSet::from([it.id.clone()]);
                 return self.view_item(it);
@@ -1510,8 +1540,19 @@ impl Ui {
                 self.drag = Drag::Bar { grab };
                 self.mouse_move();
             }
+            Act::ViewerBar => {
+                if let Some(d) = self.viewer.as_mut().and_then(|v| v.doc.as_mut())
+                    && let Some((_, y, h)) = d.bar()
+                {
+                    let grab = if (y..y + h).contains(&self.m.1) { self.m.1 - y } else { h / 2.0 };
+                    self.drag = Drag::DocBar { grab };
+                    self.mouse_move();
+                }
+            }
             Act::ViewerArea => {
-                if let Some(v) = &mut self.viewer {
+                if let Some(d) = self.viewer.as_ref().and_then(|v| v.doc.as_ref()) {
+                    self.drag = Drag::Pan { px: d.x, py: d.y };
+                } else if let Some(v) = &mut self.viewer {
                     if double {
                         v.zoom = if v.zoom > 1.0 { 1.0 } else { 2.5 };
                         v.pan = (0.0, 0.0);
@@ -1560,8 +1601,16 @@ impl Ui {
             }
             Drag::Pan { px, py } => {
                 let (dx, dy) = (self.m.0 - self.down.0, self.m.1 - self.down.1);
-                if let Some(v) = self.viewer.as_mut().filter(|v| v.zoom > 1.0) {
+                if let Some(d) = self.viewer.as_mut().and_then(|v| v.doc.as_mut()) {
+                    (d.x, d.y) = (px - dx, py - dy);
+                } else if let Some(v) = self.viewer.as_mut().filter(|v| v.zoom > 1.0) {
                     v.pan = (px + dx, py + dy);
+                }
+            }
+            Drag::DocBar { grab } => {
+                let y = self.m.1 - grab;
+                if let Some(d) = self.viewer.as_mut().and_then(|v| v.doc.as_mut()) {
+                    d.drag_bar(y);
                 }
             }
             Drag::Text(_) => {
@@ -1635,8 +1684,16 @@ impl Ui {
     }
 
     pub fn wheel(&mut self, d: f32, ctrl: bool) {
-        if let Some(v) = &mut self.viewer {
-            let _ = ctrl;
+        let dy = d;
+        if let Some(d) = self.viewer.as_mut().and_then(|v| v.doc.as_mut()) {
+            if ctrl {
+                d.zoom_by(1.15f32.powf(dy));
+            } else if win::shift() {
+                d.x -= dy * 110.0;
+            } else {
+                d.y -= dy * 110.0;
+            }
+        } else if let Some(v) = &mut self.viewer {
             let k = if d > 0.0 { 1.2 } else { 1.0 / 1.2 };
             v.zoom = (v.zoom * k).clamp(1.0, 12.0);
             if v.zoom <= 1.01 {
@@ -1779,6 +1836,21 @@ impl Ui {
                 _ => {}
             }
             return;
+        }
+        if let Some(d) = self.viewer.as_mut().and_then(|v| v.doc.as_mut()) {
+            let page = d.view_h() * 0.9;
+            match k {
+                UP => return d.y -= 60.0,
+                DOWN => return d.y += 60.0,
+                PGUP => return d.y -= page,
+                PGDN | SPACE => return d.y += page,
+                HOME => return d.y = 0.0,
+                END => return d.y = f32::MAX,
+                // + and -, on the main keys and the number pad.
+                0xBB | 0x6B => return d.zoom_by(1.2),
+                0xBD | 0x6D => return d.zoom_by(1.0 / 1.2),
+                _ => {}
+            }
         }
         if self.viewer.is_some() {
             return match k {
@@ -1979,7 +2051,7 @@ impl Ui {
             self.g.round(q, 7.0, if self.viewer.is_some() { C(0xFFFFFF, 0.14) } else { self.th.hover });
             self.tip = Some((q, tip.into()));
         }
-        self.g.icon(i, q, 15.0, c);
+        self.g.icon(i, q, 15.5, c);
         self.ctl(q, act, Role::Button, tip, None);
     }
     /// `main`: primary button with a filled background; `danger`: delete button.
@@ -2097,7 +2169,7 @@ impl Ui {
             if hot {
                 self.g.fill(q, if i == 0 { C(0xC42B1C, 1.0) } else { th.hover });
             }
-            self.g.icon(g, q, 10.0, if hot && i == 0 { C(0xFFFFFF, 1.0) } else { th.text });
+            self.g.glyph(g, q, 10.0, if hot && i == 0 { C(0xFFFFFF, 1.0) } else { th.text });
             let name = [t("Đóng", "Close"), t("Phóng to", "Maximize"), t("Thu nhỏ", "Minimize")][i];
             self.ctl(q, a, Role::Button, name, None);
         }
@@ -2164,11 +2236,11 @@ impl Ui {
         self.button(r(14.0, TB + 8.0, SW - 28.0, 40.0), Some('\u{E710}'), t("Mới", "New"), true, false, Act::NewMenu);
         let mut y = TB + 62.0;
         for (i, s, v) in [
-            ('\u{E8B7}', t("Tất cả file", "All files"), View::Folder(String::new())),
-            ('\u{EB9F}', t("Ảnh & video", "Photos & videos"), View::Photos),
-            ('\u{E81C}', t("Gần đây", "Recent"), View::Recent),
-            ('\u{E734}', t("Gắn sao", "Starred"), View::Starred),
-            ('\u{E74D}', t("Thùng rác", "Trash"), View::Trash),
+            (icons::FOLDER, t("Tất cả file", "All files"), View::Folder(String::new())),
+            (icons::IMAGE, t("Ảnh & video", "Photos & videos"), View::Photos),
+            (icons::RECENT, t("Gần đây", "Recent"), View::Recent),
+            (icons::STAR, t("Gắn sao", "Starred"), View::Starred),
+            (icons::TRASH, t("Thùng rác", "Trash"), View::Trash),
         ] {
             self.nav(y, i, s, v, "", None);
             y += 36.0;
@@ -2200,7 +2272,7 @@ impl Ui {
         for (i, a) in albums.iter().enumerate() {
             let y = y + i as f32 * 36.0 - self.side_scroll;
             if y > area.y - 36.0 && y < area.bottom() {
-                self.nav(y, '\u{E93C}', &a.name, View::Album(a.id.clone()), &a.count.to_string(), None);
+                self.nav(y, icons::ALBUM, &a.name, View::Album(a.id.clone()), &a.count.to_string(), None);
             }
         }
         self.pop_clip();
@@ -2226,7 +2298,7 @@ impl Ui {
             for (i, b) in by.iter().enumerate() {
                 let w = bar.w * *b as f32 / self.stats.bytes as f32;
                 if w >= 1.0 {
-                    self.g.round(r(x, bar.y, (w - 1.5).max(1.5), bar.h), 2.0, cat_style(Cat::from_u8(i as u8)).1);
+                    self.g.round(r(x, bar.y, (w - 1.5).max(1.5), bar.h), 2.0, tint(Cat::from_u8(i as u8)));
                 }
                 x += w;
             }
@@ -2249,7 +2321,7 @@ impl Ui {
         let sub = &sub;
         self.g.text(sub, r(q.x + 50.0, q.y + 24.0, q.w - 86.0, 16.0), 12.0, Wt::Normal, Al::L, th.sub);
         self.ctl(q, Act::AccountMenu, Role::Button, &format!("{}: {name}", t("Tài khoản", "Account")), None);
-        self.icon_btn(r(q.right() - 38.0, q.y + 8.0, 32.0, 32.0), '\u{E713}', t("Cài đặt", "Settings"), Act::Settings, th.sub);
+        self.icon_btn(r(q.right() - 38.0, q.y + 8.0, 32.0, 32.0), icons::SETTINGS, t("Cài đặt", "Settings"), Act::Settings, th.sub);
     }
 
     /// Notifications on screen, which screen readers announce.
@@ -2286,7 +2358,7 @@ impl Ui {
         let (i, col, tip) = match (&err, busy) {
             (Some(e), _) => ('\u{E783}', th.danger, e.clone()),
             (None, true) => ('\u{E895}', th.accent, t("Đang đồng bộ", "Syncing").into()),
-            _ => ('\u{E73E}', th.ok, t("Đã đồng bộ, bấm để kiểm tra lại (F5)", "In sync, click to check again (F5)").into()),
+            _ => (icons::SYNCED, th.ok, t("Đã đồng bộ, bấm để kiểm tra lại (F5)", "In sync, click to check again (F5)").into()),
         };
         self.icon_btn(r(x, 8.0, 32.0, 32.0), i, &tip, Act::Sync, col);
         if self.has_transfers() {
@@ -2306,7 +2378,7 @@ impl Ui {
         // Breadcrumbs.
         let y = TB;
         let mut x = SW + 16.0;
-        let end = self.w - 150.0;
+        let end = self.w - 110.0 - self.sort_label().1;
         if !self.back.is_empty() {
             self.icon_btn(r(x, y + 11.0, 32.0, 32.0), '\u{E72B}', t("Quay lại", "Back"), Act::Back, th.text);
             x += 40.0;
@@ -2359,9 +2431,30 @@ impl Ui {
             self.icon_btn(r(x, y + 11.0, 32.0, 32.0), i, s, Act::Grid, th.text);
             x -= 38.0;
             if !matches!(self.view, View::Recent) {
-                self.icon_btn(r(x, y + 11.0, 32.0, 32.0), '\u{E8CB}', t("Sắp xếp", "Sort"), Act::SortMenu, th.text);
+                let (name, w) = self.sort_label();
+                let q = r(x + 32.0 - w, y + 11.0, w, 32.0);
+                let tip = format!("{}: {name}", t("Sắp xếp", "Sort"));
+                self.g.round(q, 8.0, th.hover);
+                if self.hot(q) {
+                    self.g.round(q, 8.0, th.hover);
+                    self.tip = Some((q, tip.clone()));
+                }
+                self.g.icon('\u{E8CB}', r(q.x + 7.0, q.y, 22.0, q.h), 14.5, th.accent);
+                self.g.text(name, r(q.x + 35.0, q.y, w - 42.0, q.h), 13.0, Wt::Semi, Al::L, th.text);
+                self.ctl(q, Act::SortMenu, Role::Button, &tip, None);
             }
         }
+    }
+
+    /// Current order and the width of its button.
+    fn sort_label(&mut self) -> (&'static str, f32) {
+        let s = match self.sort {
+            SortBy::Name => t("Tên", "Name"),
+            SortBy::Date => t("Ngày sửa", "Date modified"),
+            SortBy::Size => t("Dung lượng", "Size"),
+            SortBy::Kind => t("Loại", "Type"),
+        };
+        (s, self.g.width(s, 13.0, Wt::Semi).ceil() + 48.0)
     }
 
     fn layout_rows(&mut self) {
@@ -2491,11 +2584,11 @@ impl Ui {
                 t("Kéo file vào đây để bắt đầu", "Drop files here to start"),
                 t("File gửi thẳng vào kênh NexDrive từ điện thoại cũng hiện ở đây.", "Files you send to the NexDrive channel from your phone show up here too."),
             ),
-            View::Photos => ('\u{EB9F}', t("Chưa có ảnh hay video", "No photos or videos yet"), t("Ảnh tải lên sẽ tự xếp theo tháng.", "Uploads are grouped by month.")),
-            View::Recent => ('\u{E81C}', t("Chưa có gì gần đây", "Nothing recent"), ""),
-            View::Starred => ('\u{E734}', t("Chưa gắn sao mục nào", "Nothing starred"), t("Gắn sao những thứ hay dùng để tìm nhanh.", "Star the things you use often.")),
-            View::Album(_) => ('\u{E93C}', t("Bộ sưu tập đang trống", "This collection is empty"), t("Kéo file thả vào tên bộ sưu tập ở bên trái.", "Drag files onto the collection name on the left.")),
-            View::Trash => ('\u{E74D}', t("Thùng rác trống", "Trash is empty"), ""),
+            View::Photos => (icons::IMAGE, t("Chưa có ảnh hay video", "No photos or videos yet"), t("Ảnh tải lên sẽ tự xếp theo tháng.", "Uploads are grouped by month.")),
+            View::Recent => (icons::RECENT, t("Chưa có gì gần đây", "Nothing recent"), ""),
+            View::Starred => (icons::STAR, t("Chưa gắn sao mục nào", "Nothing starred"), t("Gắn sao những thứ hay dùng để tìm nhanh.", "Star the things you use often.")),
+            View::Album(_) => (icons::ALBUM, t("Bộ sưu tập đang trống", "This collection is empty"), t("Kéo file thả vào tên bộ sưu tập ở bên trái.", "Drag files onto the collection name on the left.")),
+            View::Trash => (icons::TRASH, t("Thùng rác trống", "Trash is empty"), ""),
             View::Search(_) => ('\u{E721}', t("Không tìm thấy gì", "Nothing found"), t("Thử từ khoá ngắn hơn.", "Try a shorter keyword.")),
         };
         let y = c.y + c.h * 0.32;
@@ -2512,8 +2605,9 @@ impl Ui {
 
     /// Draws the thumbnail if there is one, otherwise the file type icon.
     pub fn draw_thumb(&mut self, it: &Item, q: R, rad: f32, icon: f32) {
-        let (g, col) = cat_style(it.cat);
-        if matches!(it.cat, Cat::Image | Cat::Video | Cat::Doc) {
+        // Pages of a document are unreadable at list size; its icon says more.
+        let small = q.w < 60.0;
+        if !(small && it.cat == Cat::Doc) && matches!(it.cat, Cat::Image | Cat::Video | Cat::Doc) {
             match self.thumbs.get_mut(&it.id) {
                 None => {
                     self.thumbs.insert(it.id.clone(), (Thumb::Wait, self.frame));
@@ -2533,8 +2627,10 @@ impl Ui {
                 Some((_, at)) => *at = self.frame,
             }
         }
-        self.g.round(q, rad, col.a(if self.th.dark { 0.13 } else { 0.10 }));
-        self.g.icon(g, q, icon, col);
+        if !small {
+            self.g.round(q, rad, tint(it.cat).a(if self.th.dark { 0.10 } else { 0.08 }));
+        }
+        self.g.icon(icons::of(it.cat, &it.name), q, if small { q.w * 0.8 } else { icon * 1.4 }, C(0xFFFFFF, 1.0));
     }
 
     fn draw_item(&mut self, i: usize, q: R, k: Kind) {
@@ -2545,7 +2641,8 @@ impl Ui {
         let hot = self.hot(q);
         let target = self.drag == Drag::Items && hot && it.is_folder() && !sel;
         let cur = self.cur == Some(i) && self.focus == Field::None;
-        let (icon, col) = cat_style(it.cat);
+        let icon = icons::of(it.cat, &it.name);
+        let white = C(0xFFFFFF, 1.0);
         let mut name = it.name.clone();
         if it.is_folder() {
             name += &format!(", {}", t("thư mục", "folder"));
@@ -2564,7 +2661,7 @@ impl Ui {
                     self.g.round(q, 7.0, th.hover);
                 }
                 let tq = r(q.x + 38.0, q.y + 7.0, 30.0, 30.0);
-                if it.is_folder() { self.g.icon('\u{E8D5}', tq, 20.0, col) } else { self.draw_thumb(it, tq, 5.0, 15.0) }
+                self.draw_thumb(it, tq, 5.0, 15.0);
                 let right = 250.0;
                 self.g.text(&it.name, r(q.x + 80.0, q.y, q.w - 90.0 - right, q.h), 13.5, Wt::Normal, Al::L, th.text);
                 let size = if it.is_folder() { "—".into() } else { human(it.size) };
@@ -2581,7 +2678,7 @@ impl Ui {
                     self.g.round(q, 11.0, th.hover);
                 }
                 self.g.stroke(q, 11.0, if sel || target { th.accent } else { th.line }, 1.0);
-                self.g.icon('\u{E8D5}', r(q.x + 10.0, q.y, 32.0, q.h), 22.0, col);
+                self.g.icon(icon, r(q.x + 10.0, q.y, 32.0, q.h), 23.0, white);
                 let s = if it.starred { 24.0 } else { 0.0 };
                 self.g.text(&it.name, r(q.x + 50.0, q.y, q.w - 60.0 - s, q.h), 13.5, Wt::Semi, Al::L, th.text);
                 if it.starred {
@@ -2597,7 +2694,7 @@ impl Ui {
                     self.g.round(q, 12.0, th.hover);
                 }
                 self.g.stroke(q, 12.0, if sel { th.accent } else { th.line }, if sel { 1.5 } else { 1.0 });
-                self.g.icon(icon, r(q.x + 8.0, q.y + ph + 7.0, 22.0, 18.0), 13.0, col);
+                self.g.icon(icon, r(q.x + 8.0, q.y + ph + 7.0, 22.0, 18.0), 14.5, white);
                 self.g.text(&it.name, r(q.x + 33.0, q.y + ph + 6.0, q.w - 42.0, 20.0), 13.0, Wt::Semi, Al::L, th.text);
                 let s = format!("{} · {}", human(it.size), date(it.mtime));
                 self.g.text(&s, r(q.x + 33.0, q.y + ph + 26.0, q.w - 42.0, 18.0), 11.5, Wt::Normal, Al::L, th.sub);

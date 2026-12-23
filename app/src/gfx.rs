@@ -1,10 +1,12 @@
 //! Thin layer over Direct2D/DirectWrite. All coordinates are in DIPs.
+use crate::doc::Run;
 use std::collections::HashMap;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::*;
 use windows_numerics::Vector2;
@@ -53,7 +55,7 @@ impl C {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Al {
     L,
     C,
@@ -65,6 +67,7 @@ pub enum Wt {
     Semi,
     Bold,
     Icon,
+    Mono,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -78,6 +81,7 @@ struct Key {
     wrap: bool,
 }
 
+#[derive(Debug)]
 pub struct Pixels {
     pub w: u32,
     pub h: u32,
@@ -85,12 +89,13 @@ pub struct Pixels {
     pub data: Vec<u8>,
 }
 
-/// Icon code for uploads, see [`Gfx::upload_icon`].
+/// Icon code for uploads.
 pub const UPLOAD: char = '\u{E898}';
 
 pub struct Gfx {
     d2d: ID2D1Factory,
-    upload: Option<ID2D1PathGeometry>,
+    /// By icon, color and opacity. Tied to the device.
+    svgs: HashMap<(char, u32, u32), ID2D1SvgDocument>,
     dw: IDWriteFactory,
     hwnd: HWND,
     rt: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
@@ -98,6 +103,7 @@ pub struct Gfx {
     layouts: HashMap<Key, IDWriteTextLayout>,
     text_font: HSTRING,
     icon_font: HSTRING,
+    mono_font: HSTRING,
     pub dpi: f32,
     /// Incremented each time the device is recreated; older bitmaps are no longer usable.
     pub epoch: u32,
@@ -121,7 +127,8 @@ impl Gfx {
                 HSTRING::from("Segoe UI")
             };
             Ok(Gfx {
-                upload: None,
+                svgs: HashMap::new(),
+                mono_font: pick(&["Cascadia Mono", "Consolas", "Courier New"]),
                 text_font: pick(&["Segoe UI Variable Text", "Segoe UI"]),
                 icon_font: pick(&["Segoe Fluent Icons", "Segoe MDL2 Assets"]),
                 d2d,
@@ -165,6 +172,7 @@ impl Gfx {
     /// Frees the device; the next frame creates it again.
     pub fn release(&mut self) {
         self.rt = None;
+        self.svgs.clear();
         self.layouts.clear();
     }
 
@@ -188,6 +196,7 @@ impl Gfx {
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 let b = rt.CreateSolidColorBrush(&bg.d2d(), None)?;
                 self.rt = Some((rt, b));
+                self.svgs.clear();
                 self.epoch += 1;
             }
             let rt = self.t();
@@ -314,11 +323,15 @@ impl Gfx {
         unsafe {
             if !self.formats.contains_key(&(k.size, wt)) {
                 let weight = match wt {
-                    Wt::Normal | Wt::Icon => DWRITE_FONT_WEIGHT_NORMAL,
+                    Wt::Normal | Wt::Icon | Wt::Mono => DWRITE_FONT_WEIGHT_NORMAL,
                     Wt::Semi => DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     Wt::Bold => DWRITE_FONT_WEIGHT_BOLD,
                 };
-                let font = if wt == Wt::Icon { &self.icon_font } else { &self.text_font };
+                let font = match wt {
+                    Wt::Icon => &self.icon_font,
+                    Wt::Mono => &self.mono_font,
+                    _ => &self.text_font,
+                };
                 let f = self
                     .dw
                     .CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("vi-vn"))
@@ -370,64 +383,123 @@ impl Gfx {
         }
         m.height
     }
-    /// Solid cloud with an arrow cut out of it. The font only has a thin arrow under a bar.
-    fn upload_icon(&mut self, q: R, size: f32, c: C) {
-        if self.upload.is_none() {
-            self.upload = unsafe { self.cloud() }.ok();
-        }
-        let Some(g) = &self.upload else { return };
-        let k = size / 24.0;
-        let m = windows_numerics::Matrix3x2 {
-            M11: k,
-            M12: 0.0,
-            M21: 0.0,
-            M22: k,
-            M31: q.x + (q.w - size) / 2.0,
-            M32: q.y + (q.h - size) / 2.0,
-        };
-        unsafe {
-            self.t().SetTransform(&m);
-            self.t().FillGeometry(g, self.br(c), None);
-            self.t().SetTransform(&windows_numerics::Matrix3x2::identity());
-        }
-    }
-    /// Drawn on a 24 x 24 grid.
-    unsafe fn cloud(&self) -> Result<ID2D1PathGeometry> {
-        let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
-        unsafe {
-            let g = self.d2d.CreatePathGeometry()?;
-            let s = g.Open()?;
-            s.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-            let arc = |x, y, rad| {
-                s.AddArc(&D2D1_ARC_SEGMENT {
-                    point: v(x, y),
-                    size: D2D_SIZE_F { width: rad, height: rad },
-                    rotationAngle: 0.0,
-                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                    arcSize: D2D1_ARC_SIZE_SMALL,
-                })
-            };
-            s.BeginFigure(v(6.2, 20.0), D2D1_FIGURE_BEGIN_FILLED);
-            arc(1.0, 14.6, 5.4);
-            arc(5.3, 9.2, 5.5);
-            arc(12.0, 4.0, 7.0);
-            arc(18.9, 10.2, 7.0);
-            arc(23.0, 15.1, 4.9);
-            arc(18.1, 20.0, 4.9);
-            s.EndFigure(D2D1_FIGURE_END_CLOSED);
-            s.BeginFigure(v(12.0, 8.2), D2D1_FIGURE_BEGIN_FILLED);
-            s.AddLines(&[v(16.4, 12.8), v(13.3, 12.8), v(13.3, 17.0), v(10.7, 17.0), v(10.7, 12.8), v(7.6, 12.8)]);
-            s.EndFigure(D2D1_FIGURE_END_CLOSED);
-            s.Close()?;
-            Ok(g)
-        }
-    }
+    /// Icons are 24 x 24 SVG drawings; window buttons use the system icon font.
     pub fn icon(&mut self, g: char, q: R, size: f32, c: C) {
-        if g == UPLOAD {
-            return self.upload_icon(q, size * 1.3, c);
+        if let Some(s) = crate::icons::svg(g)
+            && self.svg(g, s, q, size * 1.25, c).is_some()
+        {
+            return;
         }
+        self.glyph(g, q, size, c)
+    }
+    pub fn glyph(&mut self, g: char, q: R, size: f32, c: C) {
         if let Some(l) = self.layout(g.encode_utf8(&mut [0; 4]), size, Wt::Icon, q.w, q.h, Al::C, false) {
             unsafe { self.t().DrawTextLayout(Vector2 { X: q.x, Y: q.y }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_NONE) }
+        }
+    }
+    fn svg(&mut self, g: char, s: &str, q: R, size: f32, c: C) -> Option<()> {
+        let dc: ID2D1DeviceContext5 = self.t().cast().ok()?;
+        let k = (g, c.0, c.1.to_bits());
+        if !self.svgs.contains_key(&k) {
+            // Drawings with colors of their own say `fill="none"`; the others inherit this one.
+            let own = s.split('>').next().is_some_and(|h| h.contains("fill="));
+            let s = if own { s.to_string() } else { s.replacen("<svg ", &format!("<svg fill=\"#{:06x}\" fill-opacity=\"{}\" ", c.0, c.1), 1) };
+            let d = unsafe {
+                let mem = SHCreateMemStream(Some(s.as_bytes()))?;
+                dc.CreateSvgDocument(&mem, D2D_SIZE_F { width: 24.0, height: 24.0 }).ok()?
+            };
+            self.svgs.insert(k, d);
+        }
+        self.xf(size / 24.0, q.x + (q.w - size) / 2.0, q.y + (q.h - size) / 2.0);
+        unsafe { dc.DrawSvgDocument(&self.svgs[&k]) }
+        self.xf(1.0, 0.0, 0.0);
+        Some(())
+    }
+    /// Scales and moves everything drawn from here on. Not nested: `xf(1.0, 0.0, 0.0)` ends it.
+    pub fn xf(&self, k: f32, x: f32, y: f32) {
+        let m = windows_numerics::Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y };
+        unsafe { self.t().SetTransform(&m) }
+    }
+    /// Wrapped text in several styles: layout, width, height. It keeps brushes of the current device.
+    pub fn rich(&self, runs: &[Run], w: f32, al: Al, line: f32) -> Option<(IDWriteTextLayout, f32, f32)> {
+        let head = runs.first()?;
+        let size = |s: f32| if s > 0.0 { s } else { 14.0 };
+        let font = |r: &Run| r.font.as_deref().map_or_else(|| self.text_font.clone(), HSTRING::from);
+        unsafe {
+            let f = self
+                .dw
+                .CreateTextFormat(&font(head), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size(head.size), w!("vi-vn"))
+                .ok()?;
+            let u: Vec<u16> = runs.iter().flat_map(|r| r.text.encode_utf16()).collect();
+            let l = self.dw.CreateTextLayout(&u, &f, w, 1e6).ok()?;
+            let _ = l.SetIncrementalTabStop(48.0);
+            let _ = l.SetTextAlignment(match al {
+                Al::L => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Al::C => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Al::R => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            });
+            if line != 1.0
+                && let Ok(l) = l.cast::<IDWriteTextLayout3>()
+            {
+                let _ = l.SetLineSpacing(&DWRITE_LINE_SPACING { method: DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, height: line, baseline: line, ..Default::default() });
+            }
+            let mut at = 0;
+            for r in runs {
+                let n = r.text.encode_utf16().count() as u32;
+                let t = DWRITE_TEXT_RANGE { startPosition: at, length: n };
+                at += n;
+                if n == 0 {
+                    continue;
+                }
+                let _ = l.SetFontFamilyName(&font(r), t);
+                let _ = l.SetFontSize(size(r.size), t);
+                if r.bold {
+                    let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, t);
+                }
+                if r.italic {
+                    let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, t);
+                }
+                if r.under {
+                    let _ = l.SetUnderline(true, t);
+                }
+                if r.strike {
+                    let _ = l.SetStrikethrough(true, t);
+                }
+                if let Some(c) = r.color
+                    && let Ok(b) = self.t().CreateSolidColorBrush(&C(c, 1.0).d2d(), None)
+                {
+                    let _ = l.SetDrawingEffect(&b, t);
+                }
+            }
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m).ok()?;
+            Some((l, m.widthIncludingTrailingWhitespace, m.height))
+        }
+    }
+    pub fn put(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: C) {
+        unsafe { self.t().DrawTextLayout(Vector2 { X: x, Y: y }, l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
+    }
+    /// Filled, or outlined when `w` is set.
+    pub fn ellipse(&self, q: R, c: C, w: Option<f32>) {
+        let e = D2D1_ELLIPSE { point: Vector2 { X: q.x + q.w / 2.0, Y: q.y + q.h / 2.0 }, radiusX: q.w / 2.0, radiusY: q.h / 2.0 };
+        unsafe {
+            match w {
+                Some(w) => self.t().DrawEllipse(&e, self.br(c), w, None),
+                None => self.t().FillEllipse(&e, self.br(c)),
+            }
+        }
+    }
+    /// `crop`: fractions cut off at the left, top, right and bottom.
+    pub fn image_part(&self, b: &ID2D1Bitmap, q: R, crop: [f32; 4]) {
+        unsafe {
+            let s = b.GetSize();
+            let src = D2D_RECT_F {
+                left: s.width * crop[0],
+                top: s.height * crop[1],
+                right: s.width * (1.0 - crop[2]),
+                bottom: s.height * (1.0 - crop[3]),
+            };
+            self.t().DrawBitmap(b, Some(&q.d2d()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src))
         }
     }
     pub fn width(&mut self, s: &str, size: f32, wt: Wt) -> f32 {

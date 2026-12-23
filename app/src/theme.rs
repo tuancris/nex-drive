@@ -57,15 +57,16 @@ pub const LIGHT: Theme = Theme {
     star: c(0xE09A13),
 };
 
-pub fn cat_style(k: Cat) -> (char, C) {
+/// Color of a file type.
+pub fn tint(k: Cat) -> C {
     match k {
-        Cat::Folder => ('\u{E8B7}', c(0xF2B440)),
-        Cat::Image => ('\u{EB9F}', c(0x2FB37C)),
-        Cat::Video => ('\u{E714}', c(0xE4576B)),
-        Cat::Audio => ('\u{E8D6}', c(0xD9669E)),
-        Cat::Doc => ('\u{E8A5}', c(0x3E8BFF)),
-        Cat::Archive => ('\u{F012}', c(0xC08A4B)),
-        Cat::Code => ('\u{E943}', c(0x22B3C4)),
-        Cat::Other => ('\u{E7C3}', c(0x8492A9)),
+        Cat::Folder => c(0xF2B440),
+        Cat::Image => c(0x2FA4F5),
+        Cat::Video => c(0x9A6BF0),
+        Cat::Audio => c(0xD9669E),
+        Cat::Doc => c(0x3E7BE8),
+        Cat::Archive => c(0xC08A4B),
+        Cat::Code => c(0x22B3C4),
+        Cat::Other => c(0x8492A9),
     }
 }

@@ -20,11 +20,15 @@ ed25519-dalek = "3"
 getrandom = "0.3"
 windows-numerics = "0.3"
 windows-core = "0.62"
+# Previews of Office files.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+calamine = "0.38"
 
 [dependencies.windows]
 version = "0.62"
 features = [
-  "Foundation_Numerics",
+  "Data_Pdf", "Foundation", "Foundation_Numerics", "Storage_Streams", "UI", "Win32_System_WinRT",
   "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
   "Win32_Graphics_Imaging", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com",

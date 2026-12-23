@@ -589,6 +589,9 @@ pub fn run(rt: tokio::runtime::Handle, demo: bool, hidden: bool, start: Vec<Path
 // Sent when Explorer restarts and has forgotten every tray icon.
 thread_local!(static TASKBAR: Cell<u32> = const { Cell::new(0) });
 
+pub fn shift() -> bool {
+    down(VK_SHIFT)
+}
 fn down(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
 }

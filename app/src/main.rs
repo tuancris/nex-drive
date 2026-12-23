@@ -4,9 +4,13 @@
 mod a11y;
 mod account;
 mod drag;
+mod doc;
+mod docview;
 mod edit;
 mod gfx;
+mod icons;
 mod media;
+mod office;
 mod screens;
 mod theme;
 mod ui;

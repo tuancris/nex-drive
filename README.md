@@ -46,6 +46,7 @@ Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tua
 | 📚 **Collections** | Group files from different folders without duplicating data |
 | ⚡ **Parallel transfers** | Several parts of a file move at once; pause and resume, even after restarting the app |
 | 📦 **Large files** | Split automatically above Telegram's limit, then rejoined and verified with BLAKE3 on download |
+| 📄 **Document preview** | PDF, Word, Excel, PowerPoint, CSV, text and code open inside the app, no Office needed |
 | 🔄 **Folder backup** | Choose folders on your PC and new files are uploaded while the app is open or in the tray |
 | 🔐 **End-to-end encryption** | Optional, covers names and contents of new files (Argon2id, XChaCha20-Poly1305) |
 | 📱 **Send from your phone** | Post a file to the NexDrive channel in Telegram and it shows up on your PC |
@@ -161,5 +162,7 @@ Never commit these values. A key embedded in an executable can still be extracte
 ## License
 
 Copyright 2026 tuancris. Licensed under the [Apache License 2.0](LICENSE).
+
+Icons are based on [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) by Microsoft, under the [MIT License](assets/icons/LICENSE).
 
 NexDrive is an independent app that uses the Telegram API. It is not affiliated with or endorsed by Telegram.

@@ -9,7 +9,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::*;
 use windows::core::*;
 
-fn com() {
+pub fn com() {
     // Calling this repeatedly on the same thread is harmless.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -69,32 +69,46 @@ pub fn thumbnail(p: &Path) -> Option<Vec<u8>> {
 /// Decodes an image, applies EXIF rotation and scales the long side down to `max`.
 pub fn decode(p: &Path, max: u32) -> Option<Pixels> {
     com();
-    let run = || -> Result<Pixels> {
-        unsafe {
-            let f = wic()?;
-            let d = f.CreateDecoderFromFilename(&HSTRING::from(p), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
-            let fr = d.GetFrame(0)?;
-            let (mut w, mut h) = (0, 0);
-            fr.GetSize(&mut w, &mut h)?;
-            let k = (max as f64 / w.max(h).max(1) as f64).min(1.0);
-            let (w, h) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
-            let sc = f.CreateBitmapScaler()?;
-            sc.Initialize(&fr, w, h, WICBitmapInterpolationModeFant)?;
-            let conv = f.CreateFormatConverter()?;
-            conv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-            let turn = orientation(&fr).unwrap_or(WICBitmapTransformRotate0);
-            // The rotator reads its source in random order, so the image must already be in memory.
-            let mem = f.CreateBitmapFromSource(&conv, WICBitmapCacheOnLoad)?;
-            let rot = f.CreateBitmapFlipRotator()?;
-            rot.Initialize(&mem, turn)?;
-            let (mut w, mut h) = (0, 0);
-            rot.GetSize(&mut w, &mut h)?;
-            let mut data = vec![0u8; w as usize * h as usize * 4];
-            rot.CopyPixels(std::ptr::null(), w * 4, &mut data)?;
-            Ok(Pixels { w, h, data })
-        }
+    let run = || unsafe {
+        let f = wic()?;
+        let d = f.CreateDecoderFromFilename(&HSTRING::from(p), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        pixels(&f, &d, max)
     };
     run().ok()
+}
+pub fn decode_bytes(b: &[u8], max: u32) -> Option<Pixels> {
+    com();
+    unsafe { SHCreateMemStream(Some(b)) }.and_then(|s| decode_stream(&s, max).ok())
+}
+pub fn decode_stream(s: &IStream, max: u32) -> Result<Pixels> {
+    unsafe {
+        let f = wic()?;
+        let d = f.CreateDecoderFromStream(s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        pixels(&f, &d, max)
+    }
+}
+unsafe fn pixels(f: &IWICImagingFactory, d: &IWICBitmapDecoder, max: u32) -> Result<Pixels> {
+    unsafe {
+        let fr = d.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        fr.GetSize(&mut w, &mut h)?;
+        let k = (max as f64 / w.max(h).max(1) as f64).min(1.0);
+        let (w, h) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
+        let sc = f.CreateBitmapScaler()?;
+        sc.Initialize(&fr, w, h, WICBitmapInterpolationModeFant)?;
+        let conv = f.CreateFormatConverter()?;
+        conv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let turn = orientation(&fr).unwrap_or(WICBitmapTransformRotate0);
+        // The rotator reads its source in random order, so the image must already be in memory.
+        let mem = f.CreateBitmapFromSource(&conv, WICBitmapCacheOnLoad)?;
+        let rot = f.CreateBitmapFlipRotator()?;
+        rot.Initialize(&mem, turn)?;
+        let (mut w, mut h) = (0, 0);
+        rot.GetSize(&mut w, &mut h)?;
+        let mut data = vec![0u8; w as usize * h as usize * 4];
+        rot.CopyPixels(std::ptr::null(), w * 4, &mut data)?;
+        Ok(Pixels { w, h, data })
+    }
 }
 
 unsafe fn orientation(f: &IWICBitmapFrameDecode) -> Option<WICBitmapTransformOptions> {

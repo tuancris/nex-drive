@@ -1,6 +1,6 @@
 //! Sign-in, image viewer and dialogs.
 use crate::gfx::*;
-use crate::theme::cat_style;
+use crate::icons;
 use crate::ui::*;
 use crate::{update, win};
 use accesskit::Role;
@@ -81,7 +81,7 @@ impl Ui {
         };
         self.say(r(col.x - 40.0, col.y, col.w + 80.0, 34.0), &title);
         if self.login.is_some() && self.can_return() {
-            self.link(r(self.w - 330.0, self.h - 46.0, 200.0, 30.0), t("Quay lại NexDrive", "Back to NexDrive"), Act::LoginCancel);
+            self.link(r(self.w - 420.0, self.h - 46.0, 200.0, 30.0), t("Quay lại NexDrive", "Back to NexDrive"), Act::LoginCancel);
         }
         if matches!(self.screen, Screen::Boot(_)) {
             let y = self.h / 2.0 - 30.0;
@@ -203,7 +203,29 @@ impl Ui {
         self.g.fill(all, C(0x07090D, 1.0));
         self.on(all, Act::ViewerArea);
         let area = r(70.0, 60.0, self.w - 140.0, self.h - 90.0);
-        if let Some(b) = bmp {
+        let mut doc = self.viewer.as_mut().and_then(|v| v.doc.take());
+        let is_doc = doc.is_some();
+        let mut note = String::new();
+        if let Some(d) = &mut doc {
+            let tabs = d.sheets();
+            let foot = if tabs.is_empty() { 0.0 } else { 40.0 };
+            if d.draw(&mut self.g, r(64.0, 56.0, self.w - 128.0, self.h - 56.0 - foot)) {
+                self.anim = true;
+            }
+            note = d.status();
+            if let Some((t, ..)) = d.bar() {
+                self.on(t, Act::ViewerBar);
+            }
+            let now = d.sheet;
+            if foot > 0.0 {
+                self.sheet_tabs(r(64.0, self.h - foot, self.w - 128.0, foot), &tabs, now);
+            }
+        }
+        if let Some(v) = &mut self.viewer {
+            v.doc = doc;
+        }
+        if is_doc {
+        } else if let Some(b) = bmp {
             let s = unsafe { b.GetSize() };
             let k = (area.w / s.width).min(area.h / s.height).min(1.0) * zoom;
             let (w, h) = (s.width * k, s.height * k);
@@ -211,7 +233,7 @@ impl Ui {
         } else {
             let (cx, cy) = (self.w / 2.0, self.h / 2.0);
             let sub = C(0xFFFFFF, 0.65);
-            if it.cat == Cat::Image {
+            if crate::doc::supported(&it) {
                 self.draw_thumb(&it, r(cx - 160.0, cy - 150.0, 320.0, 240.0), 12.0, 60.0);
                 if let Some(e) = err {
                     self.g.text(&e, r(cx - 300.0, cy + 104.0, 600.0, 26.0), 14.0, Wt::Normal, Al::C, C(0xFF8B93, 1.0));
@@ -237,10 +259,13 @@ impl Ui {
         }
         self.g.fill(r(0.0, 0.0, self.w, 52.0), C(0x07090D, 0.75));
         self.icon_btn(r(12.0, 9.0, 34.0, 34.0), '\u{E72B}', t("Đóng (Esc)", "Close (Esc)"), Act::ViewerClose, WHITE);
-        self.g.text(&it.name, r(58.0, 7.0, self.w - 330.0, 20.0), 14.0, Wt::Semi, Al::L, WHITE);
-        self.say(r(58.0, 7.0, self.w - 330.0, 37.0), &it.name);
-        let s = format!("{} · {}", human(it.size), date(it.mtime));
-        self.g.text(&s, r(58.0, 27.0, self.w - 330.0, 17.0), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 0.65));
+        self.g.text(&it.name, r(58.0, 7.0, self.w - 420.0, 20.0), 14.0, Wt::Semi, Al::L, WHITE);
+        self.say(r(58.0, 7.0, self.w - 420.0, 37.0), &it.name);
+        let mut s = format!("{} · {}", human(it.size), date(it.mtime));
+        if !note.is_empty() {
+            s += &format!(" · {note}");
+        }
+        self.g.text(&s, r(58.0, 27.0, self.w - 420.0, 17.0), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 0.65));
         let star = if it.starred {
             ('\u{E735}', t("Bỏ gắn sao", "Unstar"), Act::Star(false))
         } else {
@@ -258,9 +283,40 @@ impl Ui {
         {
             self.icon_btn(r(self.w - 56.0 - i as f32 * 40.0, 9.0, 34.0, 34.0), g, s, a, WHITE);
         }
+        if is_doc {
+            for (i, (g, s, a)) in [
+                ('\u{E71E}', t("Phóng to (Ctrl + lăn chuột)", "Zoom in (Ctrl + wheel)"), Act::ViewerZoom(true)),
+                ('\u{E71F}', t("Thu nhỏ", "Zoom out"), Act::ViewerZoom(false)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                self.icon_btn(r(self.w - 268.0 - i as f32 * 40.0, 9.0, 34.0, 34.0), g, s, a, WHITE);
+            }
+        }
         let y = self.h / 2.0 - 24.0;
         self.icon_btn(r(12.0, y, 44.0, 48.0), '\u{E76B}', t("Trước", "Previous"), Act::ViewerStep(-1), WHITE);
         self.icon_btn(r(self.w - 56.0, y, 44.0, 48.0), '\u{E76C}', t("Sau", "Next"), Act::ViewerStep(1), WHITE);
+    }
+
+    fn sheet_tabs(&mut self, q: R, names: &[String], now: usize) {
+        self.g.fill(q, C(0x12161E, 1.0));
+        let w: Vec<f32> = names.iter().map(|n| (self.g.width(n, 13.0, Wt::Semi) + 28.0).clamp(56.0, 220.0)).collect();
+        // Scroll just enough to show the open sheet.
+        let end: f32 = w[..=now.min(w.len() - 1)].iter().sum();
+        let mut x = q.x + 6.0 - (end + 60.0 - q.w).max(0.0);
+        self.push_clip(q);
+        for (i, n) in names.iter().enumerate() {
+            let e = r(x, q.y + 6.0, w[i] - 4.0, 28.0);
+            let on = i == now;
+            if on || self.hot(e) {
+                self.g.round(e, 7.0, if on { C(0x1E7A4C, 1.0) } else { C(0xFFFFFF, 0.1) });
+            }
+            self.g.text(n, e.inset(4.0), 13.0, if on { Wt::Semi } else { Wt::Normal }, Al::C, C(0xFFFFFF, if on { 1.0 } else { 0.75 }));
+            self.ctl(e, Act::ViewerSheet(i), Role::Tab, n, Some(on));
+            x += w[i];
+        }
+        self.pop_clip();
     }
 
     fn card(&mut self, w: f32, h: f32, title: &str) -> R {
@@ -342,7 +398,7 @@ impl Ui {
                         self.g.round(e, 8.0, th.hover);
                     }
                     let x = e.x + 10.0 + (*depth as f32 * 18.0).min(200.0);
-                    self.g.icon('\u{E8D5}', r(x, e.y, 22.0, e.h), 15.0, cat_style(Cat::Folder).1);
+                    self.g.icon(icons::FOLDER, r(x, e.y, 22.0, e.h), 16.0, WHITE);
                     self.g.text(name, r(x + 32.0, e.y, e.right() - x - 40.0, e.h), 13.5, Wt::Normal, Al::L, th.text);
                     self.ctl(e, Act::PickFolder(id.clone()), Role::ListBoxOption, name, Some(id == pick));
                 }
@@ -363,7 +419,7 @@ impl Ui {
                     if self.hot(e) {
                         self.g.round(e, 8.0, th.hover);
                     }
-                    self.g.icon('\u{E93C}', r(e.x + 10.0, e.y, 24.0, e.h), 16.0, th.accent);
+                    self.g.icon(icons::ALBUM, r(e.x + 10.0, e.y, 24.0, e.h), 16.0, WHITE);
                     self.g.text(&a.name, r(e.x + 44.0, e.y, e.w - 100.0, e.h), 14.0, Wt::Normal, Al::L, th.text);
                     self.g.text(&a.count.to_string(), r(e.x, e.y, e.w - 12.0, e.h), 12.5, Wt::Normal, Al::R, th.sub);
                     self.ctl(e, Act::PickAlbum(a.id.clone()), Role::Button, &a.name, None);
@@ -448,7 +504,7 @@ impl Ui {
         for b in self.backups.clone() {
             let e = r(x, y, w, 38.0);
             self.g.round(e, 9.0, th.hover);
-            self.g.icon('\u{E8D5}', r(e.x + 8.0, e.y, 24.0, e.h), 15.0, cat_style(Cat::Folder).1);
+            self.g.icon(icons::FOLDER, r(e.x + 8.0, e.y, 24.0, e.h), 16.0, WHITE);
             self.g.text(&b.path, r(e.x + 42.0, e.y, e.w - 190.0, e.h), 13.5, Wt::Normal, Al::L, th.text);
             let s = if b.last > 0 { date(b.last) } else { "—".into() };
             self.g.text(&s, r(e.right() - 150.0, e.y, 104.0, e.h), 12.0, Wt::Normal, Al::R, th.sub);
