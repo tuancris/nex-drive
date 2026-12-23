@@ -224,6 +224,65 @@ impl Vault {
         }
         Err(RemoteErr::Net("getFile".into()))
     }
+
+    async fn uploaded(&self, up: &Uploaded, thumb: Option<Vec<u8>>) -> RResult<enums::InputMedia> {
+        let thumb = match thumb {
+            Some(t) if t.len() < 200 << 10 => {
+                let id = random_i64();
+                self.save_part(id, 0, 1, false, t).await?;
+                Some(types::InputFile { id, parts: 1, name: "t.jpg".into(), md5_checksum: String::new() }.into())
+            }
+            _ => None,
+        };
+        let (id, parts, name) = (up.file_id, up.parts, up.name.clone());
+        let file = if up.big {
+            types::InputFileBig { id, parts, name }.into()
+        } else {
+            types::InputFile { id, parts, name, md5_checksum: String::new() }.into()
+        };
+        Ok(types::InputMediaUploadedDocument {
+            nosound_video: false,
+            force_file: true, // keep every byte as is, do not let Telegram recompress it
+            spoiler: false,
+            file,
+            thumb,
+            mime_type: up.mime.clone(),
+            attributes: vec![types::DocumentAttributeFilename { file_name: up.name.clone() }.into()],
+            stickers: None,
+            video_cover: None,
+            video_timestamp: None,
+            ttl_seconds: None,
+        }
+        .into())
+    }
+
+    async fn send_media(&self, media: enums::InputMedia, caption: &str, random_id: i64) -> RResult<Option<i32>> {
+        let req = f::messages::SendMedia {
+            silent: true,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media: false,
+            allow_paid_floodskip: false,
+            peer: self.peer(),
+            reply_to: None,
+            media,
+            message: caption.into(),
+            random_id,
+            reply_markup: None,
+            entities: None,
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+        };
+        let r = self.tg.call(&req).await.map_err(err)?;
+        Ok(new_id(&r, random_id))
+    }
 }
 
 fn input_peer(p: &enums::Peer, chats: &[enums::Chat], users: &[enums::User]) -> enums::InputPeer {
@@ -305,6 +364,18 @@ fn media(m: enums::MessageMedia, msg: i32) -> Option<(String, u64, Loc)> {
     }
 }
 
+fn document(d: &Staged) -> enums::InputMedia {
+    types::InputMediaDocument {
+        spoiler: false,
+        id: types::InputDocument { id: d.id, access_hash: d.access_hash, file_reference: d.reference.clone() }.into(),
+        video_cover: None,
+        video_timestamp: None,
+        ttl_seconds: None,
+        query: None,
+    }
+    .into()
+}
+
 fn new_id(u: &enums::Updates, rid: i64) -> Option<i32> {
     let ups = match u {
         enums::Updates::Updates(u) => &u.updates,
@@ -377,34 +448,28 @@ impl Remote for Vault {
     }
 
     async fn send_file(&self, up: &Uploaded, caption: &str, thumb: Option<Vec<u8>>, random_id: i64) -> RResult<i32> {
-        let thumb = match thumb {
-            Some(t) if t.len() < 200 << 10 => {
-                let id = random_i64();
-                self.save_part(id, 0, 1, false, t).await?;
-                Some(types::InputFile { id, parts: 1, name: "t.jpg".into(), md5_checksum: String::new() }.into())
+        let media = self.uploaded(up, thumb).await?;
+        // If the response has no ID, treat it as sent; the next sync will see the message.
+        self.send_media(media, caption, random_id).await?.ok_or(RemoteErr::Duplicate)
+    }
+
+    async fn stage(&self, up: &Uploaded, thumb: Option<Vec<u8>>) -> RResult<Staged> {
+        let media = self.uploaded(up, thumb).await?;
+        let req = f::messages::UploadMedia { business_connection_id: None, peer: self.peer(), media };
+        match self.tg.call(&req).await.map_err(err)? {
+            enums::MessageMedia::Document(types::MessageMediaDocument { document: Some(enums::Document::Document(d)), .. }) => {
+                Ok(Staged { id: d.id, access_hash: d.access_hash, reference: d.file_reference })
             }
-            _ => None,
-        };
-        let (id, parts, name) = (up.file_id, up.parts, up.name.clone());
-        let file = if up.big {
-            types::InputFileBig { id, parts, name }.into()
-        } else {
-            types::InputFile { id, parts, name, md5_checksum: String::new() }.into()
-        };
-        let media = types::InputMediaUploadedDocument {
-            nosound_video: false,
-            force_file: true, // keep every byte as is, do not let Telegram recompress it
-            spoiler: false,
-            file,
-            thumb,
-            mime_type: up.mime.clone(),
-            attributes: vec![types::DocumentAttributeFilename { file_name: up.name.clone() }.into()],
-            stickers: None,
-            video_cover: None,
-            video_timestamp: None,
-            ttl_seconds: None,
-        };
-        let req = f::messages::SendMedia {
+            _ => Err(RemoteErr::Other("uploadMedia".into())),
+        }
+    }
+
+    async fn send_group(&self, items: &[Outgoing]) -> RResult<Vec<Option<i32>>> {
+        // A group needs at least two messages.
+        if let [one] = items {
+            return Ok(vec![self.send_media(document(&one.media), &one.caption, one.random_id).await?]);
+        }
+        let req = f::messages::SendMultiMedia {
             silent: true,
             background: false,
             clear_draft: false,
@@ -414,22 +479,21 @@ impl Remote for Vault {
             allow_paid_floodskip: false,
             peer: self.peer(),
             reply_to: None,
-            media: media.into(),
-            message: caption.into(),
-            random_id,
-            reply_markup: None,
-            entities: None,
+            multi_media: items
+                .iter()
+                .map(|x| {
+                    let (media, message) = (document(&x.media), x.caption.clone());
+                    types::InputSingleMedia { media, random_id: x.random_id, message, entities: None }.into()
+                })
+                .collect(),
             schedule_date: None,
-            schedule_repeat_period: None,
             send_as: None,
             quick_reply_shortcut: None,
             effect: None,
             allow_paid_stars: None,
-            suggested_post: None,
         };
         let r = self.tg.call(&req).await.map_err(err)?;
-        // If the response has no ID, treat it as sent; the next sync will see the message.
-        new_id(&r, random_id).ok_or(RemoteErr::Duplicate)
+        Ok(items.iter().map(|x| new_id(&r, x.random_id)).collect())
     }
 
     async fn read(&self, msg: i32, offset: u64) -> RResult<Vec<u8>> {

@@ -1,5 +1,6 @@
 use crate::crypto::{self, Master};
 use crate::lang::t;
+use crate::mail::Mail;
 use crate::model::*;
 use crate::remote::*;
 use crate::store::Store;
@@ -97,6 +98,7 @@ pub struct Inner {
     pub(crate) running: Mutex<HashMap<i64, AbortHandle>>,
     pub(crate) live: Mutex<HashMap<i64, Live>>,
     pub(crate) transfers_dirty: AtomicBool,
+    pub(crate) mail: Mail,
     /// Sync and rebuild must not overlap.
     pub(crate) sync_lock: tokio::sync::Mutex<()>,
     fetching: Mutex<HashSet<Id>>,
@@ -112,18 +114,40 @@ pub struct Live {
     speed: f64,
 }
 
-/// Single gate for every request: limits concurrency, remembers flood waits, retries after network drops.
+/// Telegram limits each kind of request separately, so a wait for one must not stop the others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// File contents, both ways.
+    Data,
+    /// Turning finished uploads into documents.
+    Stage,
+    /// New messages.
+    Send,
+    /// Reading the message list and deleting.
+    Other,
+}
+
+/// Gate for every request: limits concurrent transfers, remembers flood waits, retries after network drops.
 pub struct Gate {
     sem: Semaphore,
     limit: AtomicU64,
     ok: AtomicU64,
-    pub flood_until: AtomicI64,
+    until: [AtomicI64; 4],
 }
 impl Gate {
     const MAX: u64 = 12;
-    fn new(flood_until: i64) -> Self {
-        Gate { sem: Semaphore::new(8), limit: 8.into(), ok: 0.into(), flood_until: flood_until.into() }
+    fn new(send_until: i64) -> Self {
+        Gate { sem: Semaphore::new(8), limit: 8.into(), ok: 0.into(), until: [0.into(), 0.into(), send_until.into(), 0.into()] }
     }
+    /// Seconds left before requests of this kind are allowed again.
+    pub(crate) fn wait(&self, k: Kind) -> i64 {
+        (self.until[k as usize].load(Ordering::Relaxed) - now()).max(0)
+    }
+}
+
+pub(crate) const NET_TRIES: u32 = 8;
+pub(crate) fn net_delay(tries: u32) -> Duration {
+    Duration::from_millis((250u64 << tries).min(20_000))
 }
 
 impl Inner {
@@ -134,54 +158,62 @@ impl Inner {
         self.emit(Event::Toast { ok, text: text.into() })
     }
 
-    pub(crate) async fn call<T, F, Fut>(&self, mut f: F) -> RResult<T>
+    pub(crate) async fn ready(&self, k: Kind) {
+        loop {
+            match self.gate.wait(k) {
+                0 => return,
+                s => tokio::time::sleep(Duration::from_secs(s.min(5) as u64)).await,
+            }
+        }
+    }
+
+    /// One attempt. A flood wait is recorded and returned.
+    pub(crate) async fn once<T>(&self, k: Kind, f: impl Future<Output = RResult<T>>) -> RResult<T> {
+        let g = &self.gate;
+        // Only transfers count toward the limit, so a few large files cannot hold up messages.
+        let permit = if k == Kind::Data { Some(g.sem.acquire().await.expect("the semaphore is never closed")) } else { None };
+        let r = f.await;
+        if let Err(RemoteErr::Flood(s)) = &r {
+            // Halve the number of concurrent transfers, keeping at least two.
+            let lim = g.limit.load(Ordering::Relaxed);
+            if let Some(p) = permit
+                && lim > 2
+            {
+                p.forget();
+                let cut = g.sem.forget_permits((lim / 2).saturating_sub(1) as usize) as u64;
+                g.limit.fetch_sub(cut + 1, Ordering::Relaxed);
+            }
+            let until = now() + *s as i64 + 1;
+            g.until[k as usize].fetch_max(until, Ordering::Relaxed);
+            if k == Kind::Send {
+                let _ = self.store.set_meta("flood_until", &until.to_string());
+            }
+            self.transfers_dirty.store(true, Ordering::Relaxed);
+        } else if r.is_ok() && permit.is_some() && g.ok.fetch_add(1, Ordering::Relaxed) % 200 == 199 {
+            let lim = g.limit.load(Ordering::Relaxed);
+            if lim < Gate::MAX {
+                g.limit.fetch_add(1, Ordering::Relaxed);
+                g.sem.add_permits(1);
+            }
+        }
+        r
+    }
+
+    pub(crate) async fn call<T, F, Fut>(&self, k: Kind, mut f: F) -> RResult<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = RResult<T>>,
     {
-        let g = &self.gate;
         let mut tries = 0u32;
         loop {
-            let wait = g.flood_until.load(Ordering::Relaxed) - now();
-            if wait > 0 {
-                tokio::time::sleep(Duration::from_secs(wait.min(5) as u64)).await;
-                continue;
-            }
-            let permit = g.sem.acquire().await.expect("the semaphore is never closed");
-            let r = f().await;
-            match r {
-                Err(RemoteErr::Flood(s)) => {
-                    // Halve the number of concurrent requests, keeping at least two.
-                    let lim = g.limit.load(Ordering::Relaxed);
-                    if lim > 2 {
-                        permit.forget();
-                        let cut = (lim / 2).saturating_sub(1) as usize;
-                        let cut = g.sem.forget_permits(cut) as u64;
-                        g.limit.fetch_sub(cut + 1, Ordering::Relaxed);
-                    }
-                    let until = now() + s as i64 + 1;
-                    g.flood_until.fetch_max(until, Ordering::Relaxed);
-                    let _ = self.store.set_meta("flood_until", &until.to_string());
-                    self.transfers_dirty.store(true, Ordering::Relaxed);
-                }
-                Err(RemoteErr::Net(e)) => {
-                    drop(permit);
+            self.ready(k).await;
+            match self.once(k, f()).await {
+                Err(RemoteErr::Flood(_)) => {}
+                Err(RemoteErr::Net(_)) if tries < NET_TRIES => {
                     tries += 1;
-                    if tries > 8 {
-                        return Err(RemoteErr::Net(e));
-                    }
-                    tokio::time::sleep(Duration::from_millis((250u64 << tries).min(20_000))).await;
+                    tokio::time::sleep(net_delay(tries)).await;
                 }
-                r => {
-                    if r.is_ok() && g.ok.fetch_add(1, Ordering::Relaxed) % 200 == 199 {
-                        let lim = g.limit.load(Ordering::Relaxed);
-                        if lim < Gate::MAX {
-                            g.limit.fetch_add(1, Ordering::Relaxed);
-                            g.sem.add_permits(1);
-                        }
-                    }
-                    return r;
-                }
+                r => return r,
             }
         }
     }
@@ -251,7 +283,7 @@ impl Inner {
         let Some(f) = self.store.file(id)?.filter(|f| f.complete) else { return Ok(None) };
         let mut jpg = None;
         if !f.item.enc {
-            jpg = self.call(|| self.remote.thumb(f.vols[0].msg)).await.unwrap_or(None);
+            jpg = self.call(Kind::Data, || self.remote.thumb(f.vols[0].msg)).await.unwrap_or(None);
         }
         // No thumbnail on the channel: make one from the original if it is small enough.
         if jpg.is_none() && f.item.cat == Cat::Image && f.item.size < 24 << 20 {
@@ -593,7 +625,7 @@ impl Inner {
                     r.speed = x.speed as u64;
                 }
             }
-            l.flood_secs = (self.gate.flood_until.load(Ordering::Relaxed) - now()).max(0);
+            l.flood_secs = [Kind::Data, Kind::Stage, Kind::Send].map(|k| self.gate.wait(k)).into_iter().max().unwrap_or(0);
             drop(live);
             self.emit(Event::Transfers(l));
         }
@@ -645,6 +677,7 @@ impl Engine {
             running: Default::default(),
             live: Default::default(),
             transfers_dirty: true.into(),
+            mail: Default::default(),
             sync_lock: Default::default(),
             fetching: Default::default(),
             thumbs: Semaphore::new(4),
@@ -663,6 +696,8 @@ impl Engine {
         }).abort_handle());
         let i = inner.clone();
         tasks.push(rt.spawn(async move { i.schedule().await }).abort_handle());
+        let i = inner.clone();
+        tasks.push(rt.spawn(async move { i.mailer().await }).abort_handle());
         let i = inner.clone();
         tasks.push(rt.spawn(async move {
             let mut last = Instant::now();

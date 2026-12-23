@@ -85,8 +85,12 @@ pub struct Pixels {
     pub data: Vec<u8>,
 }
 
+/// Icon code for uploads, see [`Gfx::upload_icon`].
+pub const UPLOAD: char = '\u{E898}';
+
 pub struct Gfx {
     d2d: ID2D1Factory,
+    upload: Option<ID2D1PathGeometry>,
     dw: IDWriteFactory,
     hwnd: HWND,
     rt: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
@@ -117,6 +121,7 @@ impl Gfx {
                 HSTRING::from("Segoe UI")
             };
             Ok(Gfx {
+                upload: None,
                 text_font: pick(&["Segoe UI Variable Text", "Segoe UI"]),
                 icon_font: pick(&["Segoe Fluent Icons", "Segoe MDL2 Assets"]),
                 d2d,
@@ -365,7 +370,62 @@ impl Gfx {
         }
         m.height
     }
+    /// Solid cloud with an arrow cut out of it. The font only has a thin arrow under a bar.
+    fn upload_icon(&mut self, q: R, size: f32, c: C) {
+        if self.upload.is_none() {
+            self.upload = unsafe { self.cloud() }.ok();
+        }
+        let Some(g) = &self.upload else { return };
+        let k = size / 24.0;
+        let m = windows_numerics::Matrix3x2 {
+            M11: k,
+            M12: 0.0,
+            M21: 0.0,
+            M22: k,
+            M31: q.x + (q.w - size) / 2.0,
+            M32: q.y + (q.h - size) / 2.0,
+        };
+        unsafe {
+            self.t().SetTransform(&m);
+            self.t().FillGeometry(g, self.br(c), None);
+            self.t().SetTransform(&windows_numerics::Matrix3x2::identity());
+        }
+    }
+    /// Drawn on a 24 x 24 grid.
+    unsafe fn cloud(&self) -> Result<ID2D1PathGeometry> {
+        let v = |x: f32, y: f32| Vector2 { X: x, Y: y };
+        unsafe {
+            let g = self.d2d.CreatePathGeometry()?;
+            let s = g.Open()?;
+            s.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            let arc = |x, y, rad| {
+                s.AddArc(&D2D1_ARC_SEGMENT {
+                    point: v(x, y),
+                    size: D2D_SIZE_F { width: rad, height: rad },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                })
+            };
+            s.BeginFigure(v(6.2, 20.0), D2D1_FIGURE_BEGIN_FILLED);
+            arc(1.0, 14.6, 5.4);
+            arc(5.3, 9.2, 5.5);
+            arc(12.0, 4.0, 7.0);
+            arc(18.9, 10.2, 7.0);
+            arc(23.0, 15.1, 4.9);
+            arc(18.1, 20.0, 4.9);
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+            s.BeginFigure(v(12.0, 8.2), D2D1_FIGURE_BEGIN_FILLED);
+            s.AddLines(&[v(16.4, 12.8), v(13.3, 12.8), v(13.3, 17.0), v(10.7, 17.0), v(10.7, 12.8), v(7.6, 12.8)]);
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+            s.Close()?;
+            Ok(g)
+        }
+    }
     pub fn icon(&mut self, g: char, q: R, size: f32, c: C) {
+        if g == UPLOAD {
+            return self.upload_icon(q, size * 1.3, c);
+        }
         if let Some(l) = self.layout(g.encode_utf8(&mut [0; 4]), size, Wt::Icon, q.w, q.h, Al::C, false) {
             unsafe { self.t().DrawTextLayout(Vector2 { X: q.x, Y: q.y }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_NONE) }
         }

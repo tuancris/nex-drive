@@ -646,7 +646,11 @@ impl Store {
         let c = self.0.lock();
         let r = c
             .query_row(
-                "SELECT id,up,node,path,parent,name,size,mtime,hash,enc,replace FROM transfers WHERE state = 0 ORDER BY id LIMIT 1",
+                // Two files with the same name in one folder go one after the other, so the second one gets a free name.
+                "SELECT id,up,node,path,parent,name,size,mtime,hash,enc,replace FROM transfers t WHERE state = 0
+                 AND NOT EXISTS(SELECT 1 FROM transfers r WHERE r.state = 1 AND r.up = 1 AND t.up = 1
+                   AND r.parent = t.parent AND lower(r.name) = lower(t.name))
+                 ORDER BY id LIMIT 1",
                 [],
                 |r| {
                     Ok(TRow {

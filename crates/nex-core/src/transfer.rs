@@ -1,6 +1,7 @@
 //! Upload/download queue: parallel within each file, resumable, integrity-checked.
-use crate::engine::{Inner, Live, free_path, mtime};
+use crate::engine::{Inner, Kind, Live, free_path, mtime};
 use crate::lang::t;
+use crate::mail::Waiting;
 use crate::model::*;
 use crate::remote::*;
 use crate::store::{FileInfo, TPart, TRow};
@@ -9,10 +10,13 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::task::JoinSet;
 
 const PARALLEL_FILES: usize = 3;
 const PARALLEL_PARTS: usize = 8;
+/// Files uploaded ahead while posting to the channel has to wait.
+const MAX_WAITING: usize = 60;
 
 fn bit(b: &[u8], i: usize) -> bool {
     b.get(i / 8).is_some_and(|x| x & (1 << (i % 8)) != 0)
@@ -71,7 +75,12 @@ impl Inner {
     pub(crate) async fn schedule(self: &Arc<Self>) {
         let mut set: JoinSet<()> = JoinSet::new();
         loop {
-            while set.len() < PARALLEL_FILES {
+            loop {
+                let waiting = self.mail.waiting.load(Ordering::SeqCst);
+                self.mail.busy.store(set.len(), Ordering::SeqCst);
+                if waiting >= MAX_WAITING || set.len() >= PARALLEL_FILES + waiting {
+                    break;
+                }
                 let Ok(Some(row)) = self.store.next_transfer() else { break };
                 let id = row.id;
                 let me = self.clone();
@@ -90,7 +99,7 @@ impl Inner {
                 });
                 self.running.lock().insert(id, h);
                 // A pause command may have arrived between taking the job and registering it.
-                self.transfers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.transfers_dirty.store(true, Ordering::Relaxed);
             }
             tokio::select! {
                 _ = self.work.notified() => {}
@@ -100,7 +109,7 @@ impl Inner {
             run.retain(|_, h| !h.is_finished());
             self.live.lock().retain(|id, _| run.contains_key(id));
             drop(run);
-            self.transfers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.transfers_dirty.store(true, Ordering::Relaxed);
         }
     }
 
@@ -142,8 +151,6 @@ impl Inner {
         if old.is_some() && !row.replace {
             row.name = self.store.free_name(&row.parent, &row.name)?;
         }
-        // The parent folder must be in the journal before the file, so other devices always see the parent first.
-        self.push().await?;
 
         let cipher = self.cipher(&row.node, row.enc)?.map(Arc::new);
         let file = Arc::new(File::open(&path)?);
@@ -194,7 +201,7 @@ impl Inner {
                                 })
                             })
                             .await??;
-                            me.call(|| me.remote.save_part(fid, i as i32, n as i32, big, buf.clone())).await?;
+                            me.call(Kind::Data, || me.remote.save_part(fid, i as i32, n as i32, big, buf.clone())).await?;
                             Ok(i)
                         });
                     }
@@ -221,15 +228,20 @@ impl Inner {
                 };
                 let cap = self.caption(&meta)?;
                 let th = if row.enc || v > 0 { None } else { thumb.clone() };
-                match self.call(|| self.remote.send_file(&up, &cap, th.clone(), st.rid)).await {
-                    Ok(m) => st.msg = m,
+                let waiting = Waiting::new(self);
+                let r = match self.call(Kind::Stage, || self.remote.stage(&up, th.clone())).await {
+                    Ok(media) => self.post(Outgoing { media, caption: cap, random_id: st.rid }).await,
+                    Err(e) => Err(e),
+                };
+                drop(waiting);
+                match r {
+                    // Unknown ID, or sent before the connection dropped: the next sync will see that message.
+                    Ok(m) => st.msg = m.unwrap_or(-1),
                     Err(RemoteErr::PartsExpired) if resets < 2 => {
                         resets += 1;
                         self.store.save_tpart(row.id, v, &fresh())?;
                         continue;
                     }
-                    // Sent successfully before the connection dropped: the next sync will see that message.
-                    Err(RemoteErr::Duplicate) => st.msg = -1,
                     Err(e) => return Err(e.into()),
                 }
                 self.store.save_tpart(row.id, v, &st)?;
@@ -370,7 +382,7 @@ impl Inner {
         for v in &f.vols {
             let n = v.size.div_ceil(WIRE_CHUNK);
             if i < n {
-                let b = self.call(|| self.remote.read(v.msg, i * WIRE_CHUNK)).await?;
+                let b = self.call(Kind::Data, || self.remote.read(v.msg, i * WIRE_CHUNK)).await?;
                 return match self.cipher(&f.item.id, f.item.enc)? {
                     Some(c) => c
                         .open(idx, &b)

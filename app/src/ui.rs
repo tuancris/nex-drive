@@ -951,7 +951,7 @@ impl Ui {
                     x: 14.0,
                     y: TB + 56.0,
                     items: vec![
-                        mi('\u{E898}', t("Tải file lên", "Upload files"), Act::UploadFiles),
+                        mi(UPLOAD, t("Tải file lên", "Upload files"), Act::UploadFiles),
                         mi('\u{E8B7}', t("Tải thư mục lên", "Upload folder"), Act::UploadFolder),
                         None,
                         mi('\u{E8F4}', t("Thư mục mới", "New folder"), Act::NewFolder),
@@ -2487,7 +2487,7 @@ impl Ui {
         let th = self.th;
         let (icon, a, b) = match &self.view {
             View::Folder(_) => (
-                '\u{E898}',
+                UPLOAD,
                 t("Kéo file vào đây để bắt đầu", "Drop files here to start"),
                 t("File gửi thẳng vào kênh NexDrive từ điện thoại cũng hiện ở đây.", "Files you send to the NexDrive channel from your phone show up here too."),
             ),
@@ -2506,7 +2506,7 @@ impl Ui {
         self.say(r(c.x, y + 62.0, c.w, 52.0), &format!("{a}. {b}"));
         self.g.text(b, r(c.x, y + 92.0, c.w, 22.0), 13.5, Wt::Normal, Al::C, th.sub);
         if matches!(self.view, View::Folder(_)) {
-            self.button(r(cx - 80.0, y + 130.0, 160.0, 38.0), Some('\u{E898}'), t("Chọn file", "Choose files"), true, false, Act::UploadFiles);
+            self.button(r(cx - 80.0, y + 130.0, 160.0, 38.0), Some(UPLOAD), t("Chọn file", "Choose files"), true, false, Act::UploadFiles);
         }
     }
 
@@ -2698,7 +2698,8 @@ impl Ui {
         let left = l.active + l.queued;
         let speed: u64 = l.rows.iter().map(|x| x.speed).sum();
         let head = if l.flood_secs > 0 {
-            format!("{} {}s", t("Telegram bắt chờ", "Telegram asked to wait"), l.flood_secs)
+            let s = format!("{} {}s", t("Telegram bắt chờ", "Telegram asked to wait"), l.flood_secs);
+            if speed > 0 { format!("{s} · {}/s", human(speed)) } else { s }
         } else if left > 0 {
             format!("{} {left} {} · {}/s", t("Đang truyền", "Transferring"), t("file", if left == 1 { "file" } else { "files" }), human(speed))
         } else if l.failed > 0 {
@@ -2738,10 +2739,11 @@ impl Ui {
             };
             let ic = r(q.x + 14.0, y + 9.0, 34.0, 34.0);
             self.g.round(ic, 9.0, c.a(0.14));
-            self.g.icon(if x.state == TState::Done { '\u{E73E}' } else if x.up { '\u{E898}' } else { '\u{E896}' }, ic, 14.0, c);
+            self.g.icon(if x.state == TState::Done { '\u{E73E}' } else if x.up { UPLOAD } else { '\u{E896}' }, ic, 14.0, c);
             self.g.text(&x.name, r(q.x + 58.0, y + 6.0, q.w - 140.0, 18.0), 13.0, Wt::Semi, Al::L, th.text);
             let sub = match x.state {
                 TState::Running if x.done == 0 => t("Đang chuẩn bị…", "Preparing…").into(),
+                TState::Running if x.up && x.done >= x.size => format!("{} · {}", human(x.size), t("Đã tải lên, chờ Telegram nhận", "Uploaded, waiting for Telegram")),
                 TState::Running => format!("{} / {} · {}/s", human(x.done), human(x.size), human(x.speed)),
                 TState::Queued => t("Đang chờ", "Queued").into(),
                 TState::Paused => format!("{} · {}", t("Tạm dừng", "Paused"), human(x.done)),

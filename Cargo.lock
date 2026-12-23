@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "nex-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "nex-telegram"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "nexdrive"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "accesskit",
  "accesskit_windows",

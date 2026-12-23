@@ -360,3 +360,83 @@ async fn reader_streams_split_and_encrypted_files() {
     .await
     .unwrap();
 }
+
+fn many(dir: &Path, n: usize) -> Vec<PathBuf> {
+    (0..n).map(|i| put(dir, &format!("f{i:02}.txt"), format!("file {i}").as_bytes())).collect()
+}
+fn files_on(r: &LocalRemote) -> usize {
+    msgs(r).iter().filter(|m| m.2.is_some()).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_continue_while_posting_must_wait() {
+    let (t, r) = kit(4000);
+    let a = dev(&t.path().join("a"), &r);
+    a.synced().await;
+    r.flood_secs.store(3, Ordering::Relaxed);
+    r.flood_sends.store(1, Ordering::SeqCst);
+    let mut paths = many(t.path(), 25);
+    paths.push(put(t.path(), "movie.bin", &data(12 * MB, 5)));
+    a.e.send(Cmd::Upload { paths, parent: String::new() });
+    // 25 small files and 24 parts of the large one all arrive before anything can be posted.
+    a.until("everything uploaded", |_| r.parts_sent.load(Ordering::Relaxed) == 25 + 24).await;
+    assert_eq!(files_on(&r), 0, "posted during the flood wait");
+    a.until("posted", |d| d.root().len() == 26).await;
+    a.idle().await;
+    assert_eq!(files_on(&r), 26);
+    assert_eq!(r.parts_sent.load(Ordering::Relaxed), 25 + 24, "nothing is uploaded twice");
+    assert_eq!(*r.groups.lock(), [10, 10, 6]);
+    // Every file keeps its own name and content.
+    a.e.send(Cmd::Fetch { id: a.id("f17.txt"), purpose: Purpose::Open });
+    let Event::Ready { path: Ok(p), .. } = a.event(|e| matches!(e, Event::Ready { .. })).await else { panic!() };
+    assert_eq!(std::fs::read(p).unwrap(), b"file 17");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_group_falls_back_to_single_posts() {
+    let (t, r) = kit(4000);
+    let a = dev(&t.path().join("a"), &r);
+    a.synced().await;
+    r.reject_groups.store(true, Ordering::Relaxed);
+    r.delay_ms.store(5, Ordering::Relaxed);
+    a.e.send(Cmd::Upload { paths: many(t.path(), 15), parent: String::new() });
+    a.until("posted", |d| d.root().len() == 15).await;
+    a.idle().await;
+    assert_eq!(files_on(&r), 15);
+    assert!(r.groups.lock().iter().all(|n| *n == 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_and_cancel_while_waiting_to_post() {
+    let (t, r) = kit(4000);
+    let a = dev(&t.path().join("a"), &r);
+    a.synced().await;
+    r.flood_secs.store(2, Ordering::Relaxed);
+    r.flood_sends.store(1, Ordering::SeqCst);
+    a.e.send(Cmd::Upload { paths: many(t.path(), 12), parent: String::new() });
+    a.until("uploaded", |_| r.parts_sent.load(Ordering::Relaxed) == 12).await;
+    a.until("flood seen", |_| r.flood_sends.load(Ordering::SeqCst) == 0).await;
+    a.e.send(Cmd::Pause(None));
+    a.until("paused", |d| d.e.inner.store.transfers().unwrap().paused == 12).await;
+    let id = a.e.inner.store.transfers().unwrap().rows.iter().find(|x| x.name == "f03.txt").unwrap().id;
+    a.e.send(Cmd::Cancel(id));
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(files_on(&r), 0, "paused files must not be posted");
+    a.e.send(Cmd::Resume(None));
+    a.until("posted", |d| d.root().len() == 11).await;
+    a.idle().await;
+    assert_eq!(files_on(&r), 11);
+    assert!(!a.root().contains(&"f03.txt".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_name_from_two_folders_gets_a_free_name() {
+    let (t, r) = kit(4000);
+    let a = dev(&t.path().join("a"), &r);
+    r.delay_ms.store(20, Ordering::Relaxed);
+    let paths = (0..4).map(|i| put(t.path(), &format!("d{i}/a.txt"), format!("content {i}").as_bytes())).collect();
+    a.e.send(Cmd::Upload { paths, parent: String::new() });
+    a.until("posted", |d| d.root().len() == 4).await;
+    a.idle().await;
+    assert_eq!(a.root(), ["a (2).txt", "a (3).txt", "a (4).txt", "a.txt"]);
+}

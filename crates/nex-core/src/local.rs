@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Msg {
@@ -18,6 +18,7 @@ struct Msg {
 struct Inner {
     msgs: BTreeMap<i32, Msg>,
     parts: HashMap<i64, BTreeMap<i32, Vec<u8>>>,
+    staged: HashMap<i64, (Uploaded, Option<Vec<u8>>)>,
     seen: HashSet<i64>,
     next: i32,
 }
@@ -30,6 +31,12 @@ pub struct LocalRemote {
     /// Number of upcoming calls that fail with a network error (tests).
     pub fail_next: AtomicU32,
     pub parts_sent: AtomicU32,
+    /// Number of upcoming sends answered with a flood wait of `flood_secs` (tests).
+    pub flood_sends: AtomicU32,
+    pub flood_secs: AtomicU64,
+    pub reject_groups: AtomicBool,
+    /// Size of every group posted.
+    pub groups: Mutex<Vec<usize>>,
 }
 
 impl LocalRemote {
@@ -48,6 +55,10 @@ impl LocalRemote {
             delay_ms: 0.into(),
             fail_next: 0.into(),
             parts_sent: 0.into(),
+            flood_sends: 0.into(),
+            flood_secs: 1.into(),
+            reject_groups: false.into(),
+            groups: Default::default(),
         })
     }
     fn blob(&self, id: i32) -> PathBuf {
@@ -66,6 +77,27 @@ impl LocalRemote {
         let id = self.push(&mut s, Msg { date: now(), text: String::new(), file: Some((name.into(), data.len() as u64)) });
         std::fs::write(self.blob(id), data).unwrap();
         id
+    }
+    fn post(&self, s: &mut Inner, up: &Uploaded, caption: &str, thumb: Option<Vec<u8>>, rid: i64) -> RResult<i32> {
+        assert!(caption.encode_utf16().count() <= 1024, "caption too long");
+        if s.parts.get(&up.file_id).map_or(0, |p| p.len()) != up.parts as usize {
+            return Err(RemoteErr::PartsExpired);
+        }
+        if !s.seen.insert(rid) {
+            return Err(RemoteErr::Duplicate);
+        }
+        let data: Vec<u8> = s.parts.remove(&up.file_id).unwrap().into_values().flatten().collect();
+        let id = s.next;
+        std::fs::write(self.blob(id), &data).map_err(io)?;
+        if let Some(t) = thumb {
+            std::fs::write(self.dir.join(format!("{id}.jpg")), t).map_err(io)?;
+        }
+        Ok(self.push(s, Msg { date: now(), text: caption.into(), file: Some((up.name.clone(), data.len() as u64)) }))
+    }
+    /// Fails with a flood wait while the counter lasts.
+    fn flood(&self, left: &AtomicU32) -> RResult<()> {
+        let hit = left.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok();
+        if hit { Err(RemoteErr::Flood(self.flood_secs.load(Ordering::Relaxed))) } else { Ok(()) }
     }
     async fn lag(&self) -> RResult<()> {
         let d = self.delay_ms.load(Ordering::Relaxed);
@@ -112,21 +144,39 @@ impl Remote for LocalRemote {
     }
     async fn send_file(&self, up: &Uploaded, caption: &str, thumb: Option<Vec<u8>>, rid: i64) -> RResult<i32> {
         self.lag().await?;
-        assert!(caption.encode_utf16().count() <= 1024, "caption too long");
+        self.flood(&self.flood_sends)?;
+        let mut s = self.s.lock();
+        self.post(&mut s, up, caption, thumb, rid)
+    }
+    async fn stage(&self, up: &Uploaded, thumb: Option<Vec<u8>>) -> RResult<Staged> {
+        self.lag().await?;
         let mut s = self.s.lock();
         if s.parts.get(&up.file_id).map_or(0, |p| p.len()) != up.parts as usize {
             return Err(RemoteErr::PartsExpired);
         }
-        if !s.seen.insert(rid) {
+        s.staged.insert(up.file_id, (up.clone(), thumb));
+        Ok(Staged { id: up.file_id, access_hash: 0, reference: vec![] })
+    }
+    async fn send_group(&self, items: &[Outgoing]) -> RResult<Vec<Option<i32>>> {
+        self.lag().await?;
+        assert!((1..=GROUP_MAX).contains(&items.len()));
+        self.flood(&self.flood_sends)?;
+        let mut s = self.s.lock();
+        // Like Telegram: one bad message rejects the whole group.
+        if items.iter().any(|x| s.seen.contains(&x.random_id)) {
             return Err(RemoteErr::Duplicate);
         }
-        let data: Vec<u8> = s.parts.remove(&up.file_id).unwrap().into_values().flatten().collect();
-        let id = s.next;
-        std::fs::write(self.blob(id), &data).map_err(io)?;
-        if let Some(t) = thumb {
-            std::fs::write(self.dir.join(format!("{id}.jpg")), t).map_err(io)?;
+        if items.len() > 1 && self.reject_groups.load(Ordering::Relaxed) {
+            return Err(RemoteErr::Other("MEDIA_INVALID".into()));
         }
-        Ok(self.push(&mut s, Msg { date: now(), text: caption.into(), file: Some((up.name.clone(), data.len() as u64)) }))
+        self.groups.lock().push(items.len());
+        items
+            .iter()
+            .map(|x| {
+                let (up, thumb) = s.staged.remove(&x.media.id).ok_or(RemoteErr::PartsExpired)?;
+                self.post(&mut s, &up, &x.caption, thumb, x.random_id).map(Some)
+            })
+            .collect()
     }
     async fn read(&self, msg: i32, offset: u64) -> RResult<Vec<u8>> {
         use std::io::{Read, Seek, SeekFrom};

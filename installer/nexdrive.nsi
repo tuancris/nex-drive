@@ -1,5 +1,5 @@
 ; NexDrive installer. Called by tools\release.ps1:
-;   makensis /INPUTCHARSET UTF8 /DVERSION=0.2.0 /DEXE=...\NexDrive.exe /DOUT=...\NexDrive-Setup.exe installer\nexdrive.nsi
+;   makensis /INPUTCHARSET UTF8 /DVERSION=0.2.1 /DEXE=...\NexDrive.exe /DOUT=...\NexDrive-Setup.exe installer\nexdrive.nsi
 ; Installs for the current user only, so no administrator rights are needed.
 ; The app updates itself with "/S /UPDATE": silent, and NexDrive is opened again afterwards.
 Unicode true

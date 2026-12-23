@@ -1,6 +1,6 @@
 //! Reads and writes the journal on the channel. Message ID order is the shared order for every device.
 use crate::crypto;
-use crate::engine::{Event, Inner};
+use crate::engine::{Event, Inner, Kind};
 use crate::model::*;
 use crate::remote::*;
 use crate::store::{Entry, Snapshot};
@@ -90,7 +90,7 @@ impl Inner {
         while let Some((seq, j, rid, ops)) = self.store.outbox_next()? {
             let secret = !ops.iter().any(|o| matches!(o, Op::Key(_)));
             let text = self.wrap(format!("{J}{}", serde_json::to_string(&Journal { j, ops })?), secret)?;
-            match self.call(|| self.remote.send_text(&text, rid)).await {
+            match self.call(Kind::Send, || self.remote.send_text(&text, rid)).await {
                 Ok(()) | Err(RemoteErr::Duplicate) => self.store.outbox_sent(seq)?,
                 Err(e) => return Err(e.into()),
             }
@@ -105,7 +105,7 @@ impl Inner {
         let mut before = 0;
         let mut floor = start;
         loop {
-            let page = self.call(|| self.remote.history(floor, before)).await?;
+            let page = self.call(Kind::Other, || self.remote.history(floor, before)).await?;
             let Some(last) = page.last().map(|m| m.id) else { break };
             for m in page {
                 if start == 0
@@ -180,7 +180,7 @@ impl Inner {
         let mut data = Vec::with_capacity(size as usize);
         while (data.len() as u64) < size {
             let off = data.len() as u64;
-            let b = self.call(|| self.remote.read(m.id, off)).await?;
+            let b = self.call(Kind::Data, || self.remote.read(m.id, off)).await?;
             if b.is_empty() {
                 break;
             }
@@ -216,11 +216,11 @@ impl Inner {
             mime: "application/octet-stream".into(),
         };
         for (i, b) in data.chunks(WIRE_CHUNK as usize).enumerate() {
-            self.call(|| self.remote.save_part(up.file_id, i as i32, parts, up.big, b.to_vec())).await?;
+            self.call(Kind::Data, || self.remote.save_part(up.file_id, i as i32, parts, up.big, b.to_vec())).await?;
         }
         let cap = format!("{S}{}", serde_json::to_string(&meta)?);
         let rid = random_i64();
-        match self.call(|| self.remote.send_file(&up, &cap, None, rid)).await {
+        match self.call(Kind::Send, || self.remote.send_file(&up, &cap, None, rid)).await {
             Ok(_) | Err(RemoteErr::Duplicate) => {}
             Err(e) => return Err(e.into()),
         }
@@ -233,7 +233,7 @@ impl Inner {
             if ids.is_empty() {
                 return Ok(());
             }
-            self.call(|| self.remote.delete(&ids)).await?;
+            self.call(Kind::Other, || self.remote.delete(&ids)).await?;
             self.store.doomed_done(&ids)?;
         }
     }

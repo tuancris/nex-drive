@@ -50,6 +50,25 @@ pub struct Uploaded {
     pub mime: String,
 }
 
+/// A finished upload that Telegram has turned into a document, not posted to the channel yet.
+#[derive(Clone, Debug)]
+pub struct Staged {
+    pub id: i64,
+    pub access_hash: i64,
+    pub reference: Vec<u8>,
+}
+
+/// One message of a group send. Every file stays a separate message with its own caption.
+#[derive(Clone, Debug)]
+pub struct Outgoing {
+    pub media: Staged,
+    pub caption: String,
+    pub random_id: i64,
+}
+
+/// Most files Telegram accepts in one group.
+pub const GROUP_MAX: usize = 10;
+
 /// A log-style storage channel: messages have increasing IDs and can only be appended or deleted.
 #[async_trait]
 pub trait Remote: Send + Sync + 'static {
@@ -58,6 +77,10 @@ pub trait Remote: Send + Sync + 'static {
     async fn send_text(&self, text: &str, random_id: i64) -> RResult<()>;
     async fn save_part(&self, file_id: i64, part: i32, total: i32, big: bool, bytes: Vec<u8>) -> RResult<()>;
     async fn send_file(&self, up: &Uploaded, caption: &str, thumb: Option<Vec<u8>>, random_id: i64) -> RResult<i32>;
+    /// Turns uploaded parts into a document without posting it.
+    async fn stage(&self, up: &Uploaded, thumb: Option<Vec<u8>>) -> RResult<Staged>;
+    /// Posts up to [`GROUP_MAX`] documents in one request. The IDs match `items`; `None` means sent but the ID is unknown.
+    async fn send_group(&self, items: &[Outgoing]) -> RResult<Vec<Option<i32>>>;
     /// `offset` is a multiple of 512 KiB; returns at most 512 KiB.
     async fn read(&self, msg: i32, offset: u64) -> RResult<Vec<u8>>;
     async fn thumb(&self, msg: i32) -> RResult<Option<Vec<u8>>>;

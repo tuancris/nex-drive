@@ -159,7 +159,7 @@ pub(crate) fn err(e: InvocationError) -> RemoteErr {
         InvocationError::Rpc(r) => match r.code {
             420 => RemoteErr::Flood(r.value.unwrap_or(30) as u64),
             401 => RemoteErr::Auth,
-            _ if r.is("FILE_PART*") || r.is("FILE_ID_INVALID") => RemoteErr::PartsExpired,
+            _ if r.is("FILE_PART*") || r.is("FILE_ID_INVALID") || r.is("FILE_REFERENCE_*") => RemoteErr::PartsExpired,
             _ if r.is("RANDOM_ID_DUPLICATE") => RemoteErr::Duplicate,
             c if c < 0 || c >= 500 => RemoteErr::Net(r.to_string()),
             _ => RemoteErr::Other(r.to_string()),

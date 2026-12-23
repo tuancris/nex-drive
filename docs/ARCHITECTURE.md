@@ -37,7 +37,10 @@ The channel contains three kinds of messages:
 ## 3. File transfers
 
 - Calls `upload.getFile` / `upload.saveBigFilePart` directly to control parallelism, instead of the sequential `iter_download`.
-- Up to 3 files at once with 8 parts each, over 3 connections that share one auth key. A global limit of 8 requests is halved on a flood wait and grows gradually up to 12.
+- Up to 3 files at once with 8 parts each, over 3 connections that share one auth key. A limit of 8 data requests is halved when Telegram throttles data and grows gradually up to 12.
+- Uploading data and posting messages are separate steps with separate flood waits. While posting has to wait, up to 60 files upload ahead.
+- Finished files are posted in groups of up to 10 (`messages.uploadMedia`, then `messages.sendMultiMedia`). Each stays a separate, uncompressed message. If Telegram rejects a group, its files are posted one by one.
+- Measured on 2026-12-23: Telegram counts files, not requests. Single and grouped posting both hit a flood wait after about 50 files, so grouping saves requests but does not raise that limit.
 - A bitmap of finished parts is stored in SQLite. Telegram keeps unfinished parts for only a few minutes to a few hours; after that, the upload starts over.
 - Resuming requires checking that the source file has not changed.
 - Downloads go to a temporary file, which is renamed only after its size and BLAKE3 hash are verified.

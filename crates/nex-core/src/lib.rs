@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod engine;
 pub mod lang;
 pub mod local;
+mod mail;
 pub mod model;
 pub mod reader;
 pub mod remote;
