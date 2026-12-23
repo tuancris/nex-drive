@@ -157,6 +157,12 @@ impl Gfx {
         }
     }
 
+    /// Frees the device; the next frame creates it again.
+    pub fn release(&mut self) {
+        self.rt = None;
+        self.layouts.clear();
+    }
+
     pub fn begin(&mut self, bg: C) -> Result<()> {
         unsafe {
             if self.rt.is_none() {
@@ -164,6 +170,8 @@ impl Gfx {
                     pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
                     dpiX: self.dpi,
                     dpiY: self.dpi,
+                    // Lets debug builds read the frame back, see `shot`.
+                    usage: if cfg!(debug_assertions) { D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE } else { D2D1_RENDER_TARGET_USAGE_NONE },
                     ..Default::default()
                 };
                 let h = D2D1_HWND_RENDER_TARGET_PROPERTIES {
@@ -188,11 +196,53 @@ impl Gfx {
         if self.layouts.len() > 3000 {
             self.layouts.clear();
         }
+        #[cfg(debug_assertions)]
+        self.shot();
         if unsafe { self.t().EndDraw(None, None) }.is_err() {
             self.rt = None;
             return false;
         }
         true
+    }
+    /// For UI tests on a hidden desktop, where Windows does not compose windows and screen capture is blank:
+    /// when `NEXDRIVE_SHOT` names an empty file, the frame is written there as width, height and BGRA rows.
+    #[cfg(debug_assertions)]
+    fn shot(&self) {
+        use windows::Win32::Graphics::Gdi::*;
+        let Some(path) = std::env::var_os("NEXDRIVE_SHOT") else { return };
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) {
+            let D2D_SIZE_U { width: w, height: h } = self.px();
+            let read = || -> Result<Vec<u8>> {
+                unsafe {
+                    let t: ID2D1GdiInteropRenderTarget = self.t().cast()?;
+                    let dc = t.GetDC(D2D1_DC_INITIALIZE_MODE_COPY)?;
+                    let mut bi = BITMAPINFO::default();
+                    bi.bmiHeader = BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w as i32,
+                        biHeight: -(h as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        ..Default::default()
+                    };
+                    let (mem, mut bits) = (CreateCompatibleDC(Some(dc)), std::ptr::null_mut());
+                    let bmp = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+                    let old = SelectObject(mem, bmp.into());
+                    let done = BitBlt(mem, 0, 0, w as i32, h as i32, Some(dc), 0, 0, SRCCOPY);
+                    let _ = GdiFlush();
+                    let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+                    SelectObject(mem, old);
+                    let _ = DeleteObject(bmp.into());
+                    let _ = DeleteDC(mem);
+                    t.ReleaseDC(None)?;
+                    done.map(|_| px)
+                }
+            };
+            match read() {
+                Ok(px) => drop(std::fs::write(path, [&w.to_le_bytes()[..], &h.to_le_bytes(), &px].concat())),
+                Err(e) => eprintln!("shot: {e}"),
+            }
+        }
     }
     fn t(&self) -> &ID2D1HwndRenderTarget {
         &self.rt.as_ref().expect("call begin first").0

@@ -39,7 +39,7 @@ impl DiskDc {
 pub struct FileSession {
     mem: MemorySession,
     disk: Mutex<Disk>,
-    path: PathBuf,
+    path: Mutex<PathBuf>,
     protect: Protect,
 }
 
@@ -55,20 +55,29 @@ impl FileSession {
             data.dc_options.extend(d.dcs.iter().map(|(id, o)| (*id, o.to(*id))));
         }
         let disk = disk.unwrap_or(Disk { home: data.home_dc, dcs: HashMap::new() });
-        FileSession { mem: data.into(), disk: Mutex::new(disk), path: path.into(), protect }
+        FileSession { mem: data.into(), disk: Mutex::new(disk), path: Mutex::new(path.into()), protect }
     }
 
     fn save(&self, d: &Disk) {
         // If encryption fails, asking for a new sign-in is better than writing the key in plaintext.
         let Some(b) = serde_json::to_vec(d).ok().and_then(|b| (self.protect.seal)(&b)) else { return };
-        let tmp = self.path.with_extension("tmp");
+        let path = self.path.lock();
+        let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, b).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
+            let _ = std::fs::rename(&tmp, &*path);
         }
     }
     pub fn forget(&self) {
         let _d = self.disk.lock();
-        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&*self.path.lock());
+    }
+    /// Continues in another file; the old one is removed.
+    pub fn relocate(&self, to: &Path) -> std::io::Result<()> {
+        let _d = self.disk.lock();
+        let mut path = self.path.lock();
+        std::fs::rename(&*path, to)?;
+        *path = to.into();
+        Ok(())
     }
 }
 

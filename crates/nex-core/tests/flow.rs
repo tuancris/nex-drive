@@ -315,3 +315,48 @@ fn names() {
         assert_eq!(safe_name(a), b);
     }
 }
+
+/// What Explorer does with a file dragged out of the app: sequential reads, seeks, folders with relative paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn reader_streams_split_and_encrypted_files() {
+    let (t, r) = kit(3);
+    let body = data(5 * MB + 77, 9);
+    let a = dev(&t.path().join("a"), &r);
+    a.synced().await;
+    a.e.send(Cmd::SetKey("a long password".into()));
+    a.event(|e| matches!(e, Event::KeyReady)).await;
+    let src = t.path().join("Trip");
+    put(&src, "clip.bin", &body);
+    put(&src, "day 1/note.txt", b"hello");
+    a.e.send(Cmd::Upload { paths: vec![src], parent: String::new() });
+    a.until("present", |d| d.ls(View::Search("clip".into())).len() == 1 && d.ls(View::Search("note".into())).len() == 1).await;
+    a.idle().await;
+
+    let tree = a.e.tree(&[a.id("Trip")]).unwrap();
+    let mut names: Vec<&str> = tree.iter().map(|x| x.0.as_str()).collect();
+    assert_eq!(names[0], "Trip", "a folder comes before its contents");
+    names.sort();
+    assert_eq!(names, ["Trip", "Trip\\clip.bin", "Trip\\day 1", "Trip\\day 1\\note.txt"]);
+
+    let mut rd = a.e.reader(&a.id("clip.bin")).unwrap();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(rd.size(), body.len() as u64);
+        let mut out = vec![];
+        let mut buf = vec![0; 70_001];
+        loop {
+            let n = rd.read(out.len() as u64, &mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert!(out == body);
+        // Jump back, then across a volume boundary.
+        for pos in [10usize, 3 * MB / 2 - 5, 5 * MB + 70] {
+            let n = rd.read(pos as u64, &mut buf[..100]).unwrap();
+            assert_eq!(&buf[..n], &body[pos..(pos + 100).min(body.len())]);
+        }
+    })
+    .await
+    .unwrap();
+}

@@ -129,6 +129,18 @@ impl Tg {
         Ok(())
     }
 
+    /// Moves the session file, once the account it belongs to is known.
+    pub fn relocate(&self, to: &Path) -> std::io::Result<()> {
+        self.session.relocate(to)
+    }
+
+    /// Revokes the session on Telegram and deletes it from this PC.
+    pub async fn logout(&self) {
+        let _ = self.call(&tl::functions::auth::LogOut {}).await;
+        self.session.forget();
+        self.close();
+    }
+
     pub fn close(&self) {
         for c in &self.conns {
             c.handle.quit();

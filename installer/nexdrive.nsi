@@ -1,6 +1,7 @@
 ; NexDrive installer. Called by tools\release.ps1:
-;   makensis /INPUTCHARSET UTF8 /DVERSION=0.1.1 /DEXE=...\NexDrive.exe /DOUT=...\NexDrive-Setup.exe installer\nexdrive.nsi
+;   makensis /INPUTCHARSET UTF8 /DVERSION=0.2.0 /DEXE=...\NexDrive.exe /DOUT=...\NexDrive-Setup.exe installer\nexdrive.nsi
 ; Installs for the current user only, so no administrator rights are needed.
+; The app updates itself with "/S /UPDATE": silent, and NexDrive is opened again afterwards.
 Unicode true
 ManifestDPIAware true
 ManifestSupportedOS all
@@ -67,7 +68,10 @@ LangString M_STUCK ${LANG_ENGLISH} "NexDrive could not be closed. Please close i
 LangString M_DATA ${LANG_VIETNAMESE} "Xoá luôn phiên đăng nhập và dữ liệu NexDrive trên máy này?$\r$\n$\r$\nFile đã tải lên Telegram vẫn còn nguyên. File đang tải lên dở sẽ phải tải lại. Chọn Không nếu bạn định cài lại."
 LangString M_DATA ${LANG_ENGLISH} "Also delete the NexDrive sign-in and data on this PC?$\r$\n$\r$\nFiles already on Telegram are not affected. Unfinished uploads will have to start over. Choose No if you plan to reinstall."
 
+Var UPDATE
+
 ; Closes a running app through its main window so it can save its state.
+; A bare WM_CLOSE quits even when the app is set to stay in the tray.
 !macro CLOSE_APP un
 Function ${un}CloseApp
   FindWindow $0 "${WNDCLASS}"
@@ -97,11 +101,33 @@ FunctionEnd
 !insertmacro CLOSE_APP "un."
 
 Function .onInit
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${If} ${Errors}
+    StrCpy $UPDATE 0
+  ${Else}
+    StrCpy $UPDATE 1
+  ${EndIf}
   !insertmacro MUI_LANGDLL_DISPLAY
   ${IfNot} ${RunningX64}
   ${OrIfNot} ${AtLeastWin10}
     MessageBox MB_OK|MB_ICONSTOP "$(M_OS)" /SD IDOK
     Abort
+  ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+  ${If} $UPDATE == 1
+    Exec '"$INSTDIR\NexDrive.exe"'
+  ${EndIf}
+FunctionEnd
+
+; A failed update must not leave the user without the app they had open.
+Function .onInstFailed
+  ${If} $UPDATE == 1
+  ${AndIf} ${FileExists} "$INSTDIR\NexDrive.exe"
+    Exec '"$INSTDIR\NexDrive.exe"'
   ${EndIf}
 FunctionEnd
 
@@ -135,7 +161,11 @@ Section "$(S_APP)" SEC_APP
 SectionEnd
 
 Section "$(S_DESK)" SEC_DESK
-  CreateShortcut "$DESKTOP\NexDrive.lnk" "$INSTDIR\NexDrive.exe"
+  ; An update does not bring back a shortcut the user removed.
+  ${If} $UPDATE == 0
+  ${OrIf} ${FileExists} "$DESKTOP\NexDrive.lnk"
+    CreateShortcut "$DESKTOP\NexDrive.lnk" "$INSTDIR\NexDrive.exe"
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"
@@ -146,6 +176,7 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\NexDrive.lnk"
   Delete "$DESKTOP\NexDrive.lnk"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "NexDrive"
   DeleteRegKey HKCU "${UNKEY}"
   DeleteRegKey HKCU "Software\NexDrive"
   MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(M_DATA)" /SD IDNO IDNO keep

@@ -1,10 +1,10 @@
 //! Configuration, sign-in and engine startup. Runs on tokio and reports to the UI through the [`Post`] queue.
 use crate::gfx::Pixels;
 use crate::media;
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use nex_core::local::LocalRemote;
 use nex_core::{Engine, Event, Hooks, Id, Purpose, Remote};
-use nex_telegram::{Account, LoginIn, LoginOut, Protect, Tg, Vault, run_login};
+use nex_telegram::{LoginIn, LoginOut, Protect, Tg, Vault, run_login};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -23,19 +23,31 @@ pub enum Msg {
     Preview(Id, Result<Pixels, String>),
     Connecting,
     Login(LoginOut),
-    Ready(Engine, Account),
+    Ready(Arc<Engine>, Saved),
+    /// The account that just signed in is already in the app.
+    Same(i64),
     Failed(String),
+    Update(crate::update::State),
 }
 
+/// Who a message comes from: an account ID, a negative sign-in ticket, or [`DEMO`].
+pub type Who = i64;
+pub const DEMO: Who = 0;
+
+type Queue = (Mutex<Vec<(Who, Msg)>>, isize);
 #[derive(Clone)]
-pub struct Post(Arc<(Mutex<Vec<Msg>>, isize)>);
+pub struct Post(Arc<Queue>, Who);
 impl Post {
     pub fn new(h: HWND) -> Self {
-        Post(Arc::new((Mutex::new(vec![]), h.0 as isize)))
+        Post(Arc::new((Mutex::new(vec![]), h.0 as isize)), DEMO)
+    }
+    /// The same queue, with messages marked as coming from `who`.
+    pub fn of(&self, who: Who) -> Self {
+        Post(self.0.clone(), who)
     }
     pub fn send(&self, m: Msg) {
         let mut q = self.0.0.lock();
-        q.push(m);
+        q.push((self.1, m));
         if q.len() == 1 {
             unsafe {
                 let _ = PostMessageW(Some(HWND(self.0.1 as _)), WM_WAKE, WPARAM(0), LPARAM(0));
@@ -45,7 +57,7 @@ impl Post {
     pub fn any(&self) -> bool {
         !self.0.0.lock().is_empty()
     }
-    pub fn take(&self) -> Vec<Msg> {
+    pub fn take(&self) -> Vec<(Who, Msg)> {
         std::mem::take(&mut self.0.0.lock())
     }
 }
@@ -68,22 +80,68 @@ pub struct Config {
     pub list: bool,
     pub api_id: i32,
     pub api_hash: String,
+    pub accounts: Vec<Saved>,
+    /// The account on screen; the others keep running in the background.
+    pub current: i64,
+    /// Up to 0.1.1 there was a single account. Moved to `accounts` on load.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<Saved>,
     /// Account data to delete after signing out.
     pub wipe: Vec<i64>,
+    /// Closing the window keeps the app in the system tray. `None` means yes.
+    pub tray: Option<bool>,
+    /// The "still running in the tray" notice was shown.
+    pub tray_told: bool,
+    /// Look for new versions automatically. `None` means yes.
+    pub updates: Option<bool>,
 }
 
 pub fn root() -> PathBuf {
     let base = std::env::var_os("NEXDRIVE_DATA").map(PathBuf::from);
     base.unwrap_or_else(|| PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("NexDrive"))
 }
+pub fn dir_of(id: i64) -> PathBuf {
+    root().join("accounts").join(id.to_string())
+}
+pub fn session_of(id: i64) -> PathBuf {
+    dir_of(id).join("telegram.session")
+}
+/// Session of a sign-in in progress. It moves to the account folder once the account is known.
+fn login_session() -> PathBuf {
+    root().join("login.session")
+}
+
 fn pair(id: Option<String>, hash: Option<String>) -> Option<(i32, String)> {
     Some((id?.trim().parse().ok()?, hash.map(|h| h.trim().to_string()).filter(|h| !h.is_empty())?))
 }
 impl Config {
     pub fn load() -> Self {
         let _ = std::fs::create_dir_all(root());
-        std::fs::read(root().join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let mut c: Self =
+            std::fs::read(root().join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        c.migrate();
+        c
+    }
+    /// 0.1.1 kept one account, with its session next to the config file.
+    fn migrate(&mut self) {
+        let old = root().join("telegram.session");
+        let Some(a) = self.account.clone() else {
+            // Signed in, but the vault was not ready before the app closed.
+            if old.exists() {
+                let _ = std::fs::rename(old, login_session());
+            }
+            return;
+        };
+        let _ = std::fs::create_dir_all(dir_of(a.id));
+        // If the file is in use, leave everything as it is and try again next time.
+        if old.exists() && std::fs::rename(&old, session_of(a.id)).is_err() {
+            return;
+        }
+        self.account = None;
+        self.current = a.id;
+        self.accounts.retain(|x| x.id != a.id);
+        self.accounts.push(a);
+        self.save();
     }
     pub fn save(&self) {
         let p = root().join("config.json");
@@ -105,7 +163,7 @@ impl Config {
     pub fn wipe(&mut self) {
         let n = self.wipe.len();
         self.wipe.retain(|id| {
-            let d = root().join("accounts").join(id.to_string());
+            let d = dir_of(*id);
             d.exists() && std::fs::remove_dir_all(d).is_err()
         });
         if self.wipe.len() != n {
@@ -150,17 +208,46 @@ pub fn start_demo(rt: &Handle, post: Post) {
             Engine::start(&h, &dir.join("account"), Arc::new(r), hooks(post.clone()))
         });
         match r {
-            Ok(e) => post.send(Msg::Ready(e, Account { id: 0, name: "Demo".into(), phone: String::new() })),
+            Ok(e) => {
+                let a = Saved { id: DEMO, name: "Demo".into(), phone: String::new(), vault: (0, 0), max_parts: 4000 };
+                post.send(Msg::Ready(Arc::new(e), a))
+            }
             Err(e) => post.send(Msg::Failed(e.to_string())),
         }
     });
 }
 
-pub fn start_telegram(rt: &Handle, post: Post, cfg: Config, mut input: UnboundedReceiver<LoginIn>) {
+const PROTECT: Protect = Protect { seal: media::protect, open: media::unprotect };
+
+fn engine(h: &Handle, post: &Post, id: i64, v: Vault) -> Result<Arc<Engine>> {
+    Ok(Arc::new(Engine::start(h, &dir_of(id), Arc::new(v) as Arc<dyn Remote>, hooks(post.of(id)))?))
+}
+
+/// An account that is already signed in: local data shows right away and the network catches up afterwards.
+pub fn start_known(rt: &Handle, post: Post, creds: (i32, String), a: Saved) {
+    let h = rt.clone();
+    let post = post.of(a.id);
+    rt.spawn(async move {
+        loop {
+            let r = Tg::open(&session_of(a.id), creds.0, &creds.1, PROTECT).and_then(|(tg, mut updates)| {
+                tokio::spawn(async move { while updates.recv().await.is_some() {} });
+                engine(&h, &post, a.id, Vault::known(tg, a.vault, a.max_parts))
+            });
+            match r {
+                Ok(e) => return post.send(Msg::Ready(e, a)),
+                Err(e) => post.send(Msg::Failed(e.to_string())),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+}
+
+/// Signs in a new account. Closing `input` cancels.
+pub fn start_login(rt: &Handle, post: Post, creds: (i32, String), known: Vec<i64>, mut input: UnboundedReceiver<LoginIn>) {
     let h = rt.clone();
     rt.spawn(async move {
         loop {
-            match telegram(&h, &post, &cfg, &mut input).await {
+            match login(&h, &post, &creds, &known, &mut input).await {
                 Ok(()) => return,
                 Err(e) if input.is_closed() => return drop(e),
                 Err(e) => {
@@ -172,22 +259,8 @@ pub fn start_telegram(rt: &Handle, post: Post, cfg: Config, mut input: Unbounded
     });
 }
 
-async fn telegram(h: &Handle, post: &Post, cfg: &Config, input: &mut UnboundedReceiver<LoginIn>) -> Result<()> {
-    let (id, hash) = cfg.creds().ok_or_else(|| anyhow!("api_id"))?;
-    let file = root().join("telegram.session");
-    let (tg, mut updates) = Tg::open(&file, id, &hash, Protect { seal: media::protect, open: media::unprotect })?;
-    let start = |acc: &Account, v: Vault| {
-        let dir = root().join("accounts").join(acc.id.to_string());
-        Engine::start(h, &dir, Arc::new(v) as Arc<dyn Remote>, hooks(post.clone()))
-    };
-    // Existing account: show local data right away and sync with the network afterwards.
-    if let Some(a) = cfg.account.as_ref().filter(|_| file.exists()) {
-        let acc = Account { id: a.id, name: a.name.clone(), phone: a.phone.clone() };
-        let e = start(&acc, Vault::known(tg, a.vault, a.max_parts))?;
-        tokio::spawn(async move { while updates.recv().await.is_some() {} });
-        post.send(Msg::Ready(e, acc));
-        return Ok(());
-    }
+async fn login(h: &Handle, post: &Post, creds: &(i32, String), known: &[i64], input: &mut UnboundedReceiver<LoginIn>) -> Result<()> {
+    let (tg, mut updates) = Tg::open(&login_session(), creds.0, &creds.1, PROTECT)?;
     let acc = match tg.me().await? {
         Some(a) => a,
         None => {
@@ -195,15 +268,19 @@ async fn telegram(h: &Handle, post: &Post, cfg: &Config, input: &mut UnboundedRe
             run_login(&tg, &mut updates, input, move |o| p.send(Msg::Login(o))).await?
         }
     };
+    if known.contains(&acc.id) {
+        // Keep the session that is already running and give this one back.
+        tg.logout().await;
+        post.send(Msg::Same(acc.id));
+        return Ok(());
+    }
     post.send(Msg::Connecting);
-    let v = Vault::open(tg, None).await?;
-    let mut c = Config::load();
-    c.account =
-        Some(Saved { id: acc.id, name: acc.name.clone(), phone: acc.phone.clone(), vault: v.hint(), max_parts: v.max_parts() });
-    c.wipe.retain(|w| *w != acc.id);
-    c.save();
-    let e = start(&acc, v)?;
+    let v = Vault::open(tg.clone(), None).await?;
+    let a = Saved { id: acc.id, name: acc.name, phone: acc.phone, vault: v.hint(), max_parts: v.max_parts() };
+    std::fs::create_dir_all(dir_of(a.id))?;
+    tg.relocate(&session_of(a.id))?;
+    let e = engine(h, post, a.id, v)?;
     tokio::spawn(async move { while updates.recv().await.is_some() {} });
-    post.send(Msg::Ready(e, acc));
+    post.send(Msg::Ready(e, a));
     Ok(())
 }

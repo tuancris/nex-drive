@@ -1,6 +1,9 @@
 # Build dist\NexDrive-Setup.exe and the portable dist\NexDrive.exe with the API key embedded, so users only scan a QR code.
 # Key source: NEXDRIVE_API_ID / NEXDRIVE_API_HASH, else the key already saved by NexDrive on this PC.
 # The key is never printed and never written to the source tree.
+# Also writes dist\update.json, which installed copies read to update themselves. It is signed with the private key in
+# %USERPROFILE%\.nexdrive\update.key (or NEXDRIVE_UPDATE_KEY); losing that key means installed copies can no longer update.
+# Optional Authenticode signing: set NEXDRIVE_SIGN_THUMBPRINT to the thumbprint of an installed code signing certificate.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $id = $env:NEXDRIVE_API_ID
@@ -15,6 +18,17 @@ if (-not $id -or -not $hash) {
 }
 if ($id -notmatch '^[1-9]\d*$' -or $hash -notmatch '^[0-9a-fA-F]{32}$') {
     throw 'Missing API key. Set NEXDRIVE_API_ID and NEXDRIVE_API_HASH first.'
+}
+
+$updateKey = if ($env:NEXDRIVE_UPDATE_KEY) { $env:NEXDRIVE_UPDATE_KEY } else { Join-Path $env:USERPROFILE '.nexdrive\update.key' }
+if (-not (Test-Path $updateKey)) { throw "Update signing key not found: $updateKey" }
+
+function Protect-File($file) {
+    if (-not $env:NEXDRIVE_SIGN_THUMBPRINT) { return }
+    $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+    if (-not $tool) { throw 'signtool.exe not found (Windows SDK)' }
+    & $tool.FullName sign /sha1 $env:NEXDRIVE_SIGN_THUMBPRINT /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $file
+    if ($LASTEXITCODE) { throw "could not sign $file" }
 }
 
 $old = $env:NEXDRIVE_API_ID, $env:NEXDRIVE_API_HASH, $env:CARGO_ENCODED_RUSTFLAGS
@@ -46,6 +60,7 @@ if (Test-Path $out) {
     Move-Item $out (Join-Path $dist ('NexDrive-old-{0:yyyyMMddHHmmss}.exe' -f (Get-Date)))
 }
 Copy-Item $exe $out
+Protect-File $out
 
 # Installer (NSIS 3).
 $nsis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
@@ -55,8 +70,22 @@ $version = [regex]::Match((Get-Content (Join-Path $root 'Cargo.toml') -Raw), '(?
 $setup = Join-Path $dist 'NexDrive-Setup.exe'
 & $nsis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DEXE=$out" "/DOUT=$setup" (Join-Path $root 'installer\nexdrive.nsi')
 if ($LASTEXITCODE) { throw 'makensis failed' }
+Protect-File $setup
 
-$sums = foreach ($f in $setup, $out) {
+# Signed update manifest.
+$json = Join-Path $dist 'update.json'
+$env:SETUP_SHA256 = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+$url = "https://github.com/tuancris/nex-drive/releases/download/v$version/NexDrive-Setup.exe"
+Push-Location $root
+try {
+    cargo run --locked -q -p nexdrive --example sign_update -- sign $updateKey $version $setup $url $json
+    if ($LASTEXITCODE) { throw 'could not sign the update manifest' }
+} finally {
+    $env:SETUP_SHA256 = $null
+    Pop-Location
+}
+
+$sums = foreach ($f in $setup, $out, $json) {
     $sha = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
     "$sha  $(Split-Path $f -Leaf)"
     Write-Host ('OK  {0:N1} MB  {1}' -f ((Get-Item $f).Length / 1MB), $f)

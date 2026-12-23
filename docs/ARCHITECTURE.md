@@ -91,9 +91,18 @@ Two crates plus the app. `nex-core` does not depend on grammers or Win32: it def
 - Still visible to others: the number, size and timing of files. Files uploaded before encryption was turned on stay in plaintext.
 - A device without the key stops syncing and never sends plaintext.
 
+## The Windows app around the core
+
+- **Accounts:** one engine, database and session per account under `accounts/<id>`. All engines run; the UI shows one of them.
+- **Closing:** the close button (`SC_CLOSE`) hides the window in the tray. A bare `WM_CLOSE` always quits, which the installer relies on.
+- **One copy:** a second launch hands its files to the running copy and exits.
+- **Dragging out:** virtual files (`CFSTR_FILECONTENTS`) read straight from Telegram as streams. The data object lives in the multithreaded apartment, so reads do not block the window.
+- **Screen readers:** each frame records its controls; AccessKit exposes them through UI Automation, only while something is listening.
+- **Updates:** `update.json` in the latest release names the version and the SHA-256 of the installer and is signed with Ed25519. The public key is `assets/update.pub`.
+
 ## Not done yet
 
-UI Automation, multiple accounts at once, code signing, automatic updates, running in the system tray, dragging files from the app to Explorer, macOS.
+A code signing certificate (`tools/release.ps1` signs when one is configured), macOS.
 
 ## 8. Lessons from Telegram-Drive 4.7.1
 

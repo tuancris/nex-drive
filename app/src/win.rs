@@ -1,12 +1,17 @@
-//! Win32 window: custom frame, events, drag and drop, file pickers, clipboard.
-use crate::account::WM_WAKE;
-use crate::ui::{Act, Ui};
-use std::cell::RefCell;
+//! Win32 window: custom frame, events, system tray, single instance, drag and drop, file pickers, clipboard.
+use crate::account::{WM_WAKE, root};
+use crate::{a11y, drag};
+use crate::ui::{Act, Field, Ui};
+use nex_core::Cmd;
+use nex_core::lang::t;
+use std::cell::{Cell, RefCell};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -14,6 +19,7 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::Time::*;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
@@ -25,6 +31,11 @@ use windows::core::*;
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
 const TICK: usize = 1;
+const TICK_MS: u32 = 120;
+/// Nothing needs drawing while the window is hidden in the tray.
+const TICK_HIDDEN_MS: u32 = 1000;
+const WM_TRAY: u32 = WM_APP + 2;
+const WM_DRAG_OUT: u32 = WM_APP + 3;
 
 /// System dialogs run their own message loop and call back into wndproc, so actions that open one
 /// run while `Ui` is borrowed; events nested inside that period are ignored.
@@ -52,10 +63,224 @@ pub fn show(h: HWND, s: Show) {
         let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(c as usize), LPARAM(0));
     }
 }
+/// What the user's close button does: hide in the tray, or quit. A bare WM_CLOSE always quits; the installer relies on it.
 pub fn close(h: HWND) {
     unsafe {
-        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
     }
+}
+pub fn visible(h: HWND) -> bool {
+    unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+}
+fn reveal(h: HWND) {
+    unsafe {
+        let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(h);
+        SetTimer(Some(h), TICK, TICK_MS, None);
+    }
+    redraw(h);
+}
+fn hide(h: HWND) {
+    unsafe {
+        let _ = ShowWindow(h, SW_HIDE);
+        SetTimer(Some(h), TICK, TICK_HIDDEN_MS, None);
+    }
+    with(|u| {
+        u.rest();
+        if !u.cfg.tray_told {
+            u.cfg.tray_told = true;
+            u.cfg.save();
+            let s = t(
+                "NexDrive vẫn chạy ở đây. Bấm chuột phải vào biểu tượng để thoát.",
+                "NexDrive is still running here. Right-click the icon to quit.",
+            );
+            notify(h, "NexDrive", s);
+        }
+    });
+}
+
+// ---- system tray ----
+
+fn wide<const N: usize>(s: &str) -> [u16; N] {
+    let mut out = [0; N];
+    // The last element stays zero.
+    for (a, b) in out[..N - 1].iter_mut().zip(s.encode_utf16()) {
+        *a = b;
+    }
+    out
+}
+fn tray_data(h: HWND, flags: NOTIFY_ICON_DATA_FLAGS) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1, uFlags: flags, ..Default::default() }
+}
+thread_local!(static TIP: Cell<usize> = const { Cell::new(0) });
+fn tip_text(left: usize) -> String {
+    match left {
+        0 => "NexDrive".into(),
+        1 => format!("NexDrive · {}", t("còn 1 file", "1 file left")),
+        n => format!("NexDrive · {}", t("còn {} file", "{} files left").replace("{}", &n.to_string())),
+    }
+}
+/// Adds or removes the tray icon.
+pub fn tray(h: HWND, on: bool) {
+    unsafe {
+        let mut d = tray_data(h, NIF_ICON | NIF_MESSAGE | NIF_TIP);
+        if on {
+            let d_ = GetDpiForSystem();
+            let (w, y) = (GetSystemMetricsForDpi(SM_CXSMICON, d_), GetSystemMetricsForDpi(SM_CYSMICON, d_));
+            let inst = GetModuleHandleW(None).unwrap_or_default();
+            // LR_SHARED: the system owns the icon.
+            d.hIcon = LoadImageW(Some(inst.into()), PCWSTR(1 as _), IMAGE_ICON, w, y, LR_SHARED).map(|i| HICON(i.0)).unwrap_or_default();
+            d.uCallbackMessage = WM_TRAY;
+            d.szTip = wide(&tip_text(TIP.get()));
+            let _ = Shell_NotifyIconW(NIM_ADD, &d);
+        } else {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &d);
+        }
+    }
+}
+pub fn tray_tip(h: HWND, left: usize) {
+    if TIP.replace(left) != left {
+        let mut d = tray_data(h, NIF_TIP);
+        d.szTip = wide(&tip_text(left));
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+        }
+    }
+}
+/// A Windows notification. Needs the tray icon; without it nothing is shown.
+pub fn notify(h: HWND, title: &str, text: &str) {
+    let mut d = tray_data(h, NIF_INFO);
+    d.szInfoTitle = wide(title);
+    d.szInfo = wide(text);
+    d.dwInfoFlags = NIIF_USER | NIIF_RESPECT_QUIET_TIME;
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+fn tray_menu(h: HWND) {
+    let Some((moving, paused)) = with(|u| u.load()) else { return reveal(h) };
+    let cmd = unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let add = |id: usize, s: &str, on: bool| {
+            let _ = AppendMenuW(m, if on { MF_STRING } else { MF_STRING | MF_GRAYED }, id, &HSTRING::from(s));
+        };
+        add(1, t("Mở NexDrive", "Open NexDrive"), true);
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        add(2, t("Tạm dừng truyền file", "Pause transfers"), moving > 0);
+        add(3, t("Tiếp tục truyền file", "Resume transfers"), paused > 0);
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+        add(4, t("Thoát", "Quit"), true);
+        let _ = SetMenuDefaultItem(m, 1, 0);
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        // Without this the menu would stay open when the user clicks elsewhere.
+        let _ = SetForegroundWindow(h);
+        let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None);
+        let _ = DestroyMenu(m);
+        c.0
+    };
+    match cmd {
+        1 => reveal(h),
+        2 => drop(with(|u| u.send_all(Cmd::Pause(None)))),
+        3 => drop(with(|u| u.send_all(Cmd::Resume(None)))),
+        4 => unsafe {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        },
+        _ => {}
+    }
+}
+
+// ---- one running copy ----
+
+const INSTANCE: PCWSTR = w!("NexDriveInstance");
+const HANDOVER: usize = 0x4E58;
+/// Copies with another data folder, and the demo, are separate apps.
+fn instance(demo: bool) -> usize {
+    let s = format!("{}|{demo}", root().display()).to_lowercase();
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) as usize | 1
+}
+fn other(key: usize) -> Option<HWND> {
+    let mut h = None;
+    loop {
+        let w = unsafe { FindWindowExW(None, h, CLASS, None) }.ok().filter(|w| !w.is_invalid())?;
+        if unsafe { GetPropW(w, INSTANCE) }.0 as usize == key {
+            return Some(w);
+        }
+        h = Some(w);
+    }
+}
+/// `true`: NexDrive is already running and took over, so this process should exit.
+pub fn hand_over(demo: bool, hidden: bool, files: &[PathBuf]) -> bool {
+    let key = instance(demo);
+    let name = HSTRING::from(format!("Local\\NexDrive-{key:x}"));
+    let data: Vec<u16> = files.iter().flat_map(|f| f.as_os_str().encode_wide().chain([0])).collect();
+    // The other copy may still be starting or closing (an update restarts the app), so try for a while.
+    for _ in 0..100 {
+        unsafe {
+            match CreateMutexW(None, false, &name) {
+                // Held until the process ends.
+                Ok(_) if GetLastError() != ERROR_ALREADY_EXISTS => return false,
+                Ok(m) => drop(CloseHandle(m)),
+                Err(_) => {}
+            }
+            if let Some(w) = other(key) {
+                if hidden {
+                    return true;
+                }
+                let mut pid = 0;
+                GetWindowThreadProcessId(w, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                let c = COPYDATASTRUCT { dwData: HANDOVER, cbData: (data.len() * 2) as u32, lpData: data.as_ptr() as _ };
+                let mut ok = 0;
+                SendMessageTimeoutW(w, WM_COPYDATA, WPARAM(0), LPARAM(&c as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut ok));
+                if ok == 1 {
+                    return true;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    true
+}
+fn received(c: &COPYDATASTRUCT) -> Vec<PathBuf> {
+    if c.lpData.is_null() || c.cbData < 2 {
+        return vec![];
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize) };
+    let u: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    u.split(|c| *c == 0).filter(|p| !p.is_empty()).map(|p| std::ffi::OsString::from_wide(p).into()).collect()
+}
+
+// ---- start with Windows, installed copy ----
+
+const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+fn run_line() -> Option<String> {
+    Some(format!("\"{}\" --hidden", std::env::current_exe().ok()?.display()))
+}
+pub fn autostart() -> bool {
+    let mut buf = [0u16; 1024];
+    let mut n = size_of_val(&buf) as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("NexDrive"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut n)) };
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    r.is_ok() && run_line() == Some(String::from_utf16_lossy(&buf[..len]))
+}
+pub fn set_autostart(on: bool) {
+    unsafe {
+        if !on {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("NexDrive"));
+        } else if let Some(s) = run_line() {
+            let u: Vec<u16> = s.encode_utf16().chain([0]).collect();
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("NexDrive"), REG_SZ.0, Some(u.as_ptr() as _), (u.len() * 2) as u32);
+        }
+    }
+}
+/// Set up by the installer, as opposed to the portable exe.
+pub fn installed() -> bool {
+    std::env::current_exe().is_ok_and(|p| p.with_file_name("Uninstall.exe").exists())
+}
+pub fn sha256(b: &[u8]) -> Option<String> {
+    let mut out = [0u8; 32];
+    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut out) }.is_ok().then(|| out.iter().map(|x| format!("{x:02x}")).collect())
 }
 pub fn is_max(h: HWND) -> bool {
     unsafe { IsZoomed(h).as_bool() }
@@ -196,6 +421,36 @@ pub fn paste() -> Option<String> {
     }
 }
 
+// ---- dragging out to Explorer ----
+
+thread_local!(static DRAGGING: Cell<bool> = const { Cell::new(false) });
+/// Called while `Ui` is borrowed, so the drag starts from a message of its own.
+pub fn drag_out(h: HWND) {
+    if !DRAGGING.get() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_DRAG_OUT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+fn run_drag(h: HWND) {
+    if DRAGGING.get() {
+        return;
+    }
+    let Some(Some((engine, ids))) = with(|u| u.drag_files()) else { return };
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+    DRAGGING.set(true);
+    let r = drag::run(engine, ids);
+    DRAGGING.set(false);
+    go(h, |u| {
+        u.end_drag();
+        if let Err(e) = r {
+            u.toast(false, &e.message(), None);
+        }
+    });
+}
+
 // ---- dragging in from Explorer ----
 
 #[implement(IDropTarget)]
@@ -209,9 +464,12 @@ impl Drop_Impl {
         with(|u| {
             let k = 96.0 / u.g.dpi;
             u.m = (q.x as f32 * k, q.y as f32 * k);
-            u.shell_drop = on && ok && u.engine.is_some();
+            // Our own files came back over the window: they can still go to a folder or collection.
+            let own = DRAGGING.get();
+            u.shell_drop = on && ok && !own && u.engine.is_some();
             if !eff.is_null() {
-                unsafe { *eff = if u.shell_drop { DROPEFFECT_COPY } else { DROPEFFECT_NONE } }
+                let accept = if own { u.can_drop() } else { u.shell_drop || (!on && ok) };
+                unsafe { *eff = if accept { DROPEFFECT_COPY } else { DROPEFFECT_NONE } }
             }
         });
         redraw(self.0);
@@ -234,7 +492,7 @@ fn files(d: Ref<IDataObject>) -> Vec<PathBuf> {
         v
     }
 }
-thread_local!(static HAS_FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+thread_local!(static HAS_FILES: Cell<bool> = const { Cell::new(false) });
 impl IDropTarget_Impl for Drop_Impl {
     fn DragEnter(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
         HAS_FILES.set(!files(d).is_empty());
@@ -246,13 +504,21 @@ impl IDropTarget_Impl for Drop_Impl {
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
-        with(|u| u.shell_drop = false);
+        with(|u| {
+            u.shell_drop = false;
+            u.m = (-1.0, -1.0);
+        });
         redraw(self.0);
         Ok(())
     }
     fn Drop(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, p: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
-        self.at(p, false, e, false);
+        if DRAGGING.get() {
+            self.at(p, false, e, false);
+            with(|u| u.mouse_up());
+            return Ok(());
+        }
         let f = files(d);
+        self.at(p, false, e, !f.is_empty());
         with(|u| {
             let to = u.drop_folder();
             u.upload(f, to)
@@ -263,12 +529,13 @@ impl IDropTarget_Impl for Drop_Impl {
 
 // ---- window lifecycle ----
 
-pub fn run(rt: tokio::runtime::Handle, demo: bool, start: Vec<PathBuf>) -> Result<()> {
+const CLASS: PCWSTR = w!("NexDriveWindow");
+
+pub fn run(rt: tokio::runtime::Handle, demo: bool, hidden: bool, start: Vec<PathBuf>) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         OleInitialize(None)?;
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("NexDriveWindow");
         let icon = LoadIconW(Some(inst), PCWSTR(1 as _)).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -278,7 +545,7 @@ pub fn run(rt: tokio::runtime::Handle, demo: bool, start: Vec<PathBuf>) -> Resul
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hIcon: icon,
             hIconSm: icon,
-            lpszClassName: class,
+            lpszClassName: CLASS,
             ..Default::default()
         };
         RegisterClassExW(&wc);
@@ -288,7 +555,7 @@ pub fn run(rt: tokio::runtime::Handle, demo: bool, start: Vec<PathBuf>) -> Resul
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as _), Default::default());
         let (w, h) = (px(1240.0).min(wa.right - wa.left), px(800.0).min(wa.bottom - wa.top));
         let (x, y) = (wa.left + (wa.right - wa.left - w) / 2, wa.top + (wa.bottom - wa.top - h) / 2);
-        let hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, class, w!("NexDrive"), WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, Some(inst), None)?;
+        let hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, CLASS, w!("NexDrive"), WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, Some(inst), None)?;
         let ui = Ui::new(hwnd, GetDpiForWindow(hwnd) as f32, rt, demo, start)?;
         UI.with(|u| *u.borrow_mut() = Some(ui));
         // A 1px glass border keeps the system shadow on a custom-drawn window.
@@ -296,8 +563,17 @@ pub fn run(rt: tokio::runtime::Handle, demo: bool, start: Vec<PathBuf>) -> Resul
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
         let target: IDropTarget = Drop(hwnd).into();
         RegisterDragDrop(hwnd, &target)?;
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        SetTimer(Some(hwnd), TICK, 120, None);
+        let _ = SetPropW(hwnd, INSTANCE, Some(HANDLE(instance(demo) as _)));
+        a11y::init(hwnd);
+        TASKBAR.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        let in_tray = with(|u| u.cfg.tray.unwrap_or(true)).unwrap_or(true);
+        tray(hwnd, in_tray);
+        if !hidden {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        } else if !in_tray {
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        }
+        SetTimer(Some(hwnd), TICK, if hidden { TICK_HIDDEN_MS } else { TICK_MS }, None);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&m);
@@ -309,6 +585,9 @@ pub fn run(rt: tokio::runtime::Handle, demo: bool, start: Vec<PathBuf>) -> Resul
     }
     Ok(())
 }
+
+// Sent when Explorer restarts and has forgotten every tray icon.
+thread_local!(static TASKBAR: Cell<u32> = const { Cell::new(0) });
 
 fn down(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
@@ -423,7 +702,68 @@ extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 let _ = ValidateRect(Some(h), None);
-                with(|u| u.paint());
+                if with(|u| u.paint()).is_some() {
+                    a11y::update(|| with(|u| u.tree()).unwrap_or_else(a11y::empty));
+                }
+                LRESULT(0)
+            }
+            WM_GETOBJECT => match a11y::get_object(w, l) {
+                Some(r) => {
+                    // The next frame describes the window to whoever just connected.
+                    redraw(h);
+                    r
+                }
+                None => DefWindowProcW(h, msg, w, l),
+            },
+            a11y::WM_A11Y => {
+                for q in a11y::requests() {
+                    go(h, |u| u.a11y_action(q));
+                }
+                LRESULT(0)
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                a11y::focus(msg == WM_SETFOCUS);
+                DefWindowProcW(h, msg, w, l)
+            }
+            // Menu key and Shift+F10. Right clicks are handled in WM_RBUTTONUP.
+            WM_CONTEXTMENU => go(h, |u| u.menu_key()),
+            WM_SYSCOMMAND if w.0 & 0xFFF0 == SC_CLOSE as usize => {
+                if with(|u| u.cfg.tray.unwrap_or(true)).unwrap_or(false) {
+                    hide(h);
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(h, msg, w, l)
+                }
+            }
+            WM_TRAY => {
+                match l.0 as u32 & 0xFFFF {
+                    WM_LBUTTONUP | NIN_BALLOONUSERCLICK => reveal(h),
+                    WM_RBUTTONUP => tray_menu(h),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_DRAG_OUT => {
+                run_drag(h);
+                LRESULT(0)
+            }
+            WM_COPYDATA => {
+                let c = &*(l.0 as *const COPYDATASTRUCT);
+                if c.dwData != HANDOVER {
+                    return LRESULT(0);
+                }
+                let f = received(c);
+                // Busy with a system dialog: the sender tries again.
+                if !f.is_empty() && with(|u| u.receive(f)).is_none() {
+                    return LRESULT(0);
+                }
+                reveal(h);
+                LRESULT(1)
+            }
+            _ if msg == TASKBAR.get() && msg != 0 => {
+                if with(|u| u.cfg.tray.unwrap_or(true)).unwrap_or(true) {
+                    tray(h, true);
+                }
                 LRESULT(0)
             }
             WM_SIZE => go(h, |u| u.g.resize()),
@@ -446,7 +786,10 @@ extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     redraw(h);
                 }
                 // Messages that arrive while a system dialog is open are picked up on a later tick.
-                with(|u| u.pump_if_any());
+                with(|u| {
+                    u.pump_if_any();
+                    u.tick()
+                });
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -472,9 +815,19 @@ extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let d = (w.0 >> 16) as i16 as f32 / 120.0;
                 go(h, |u| u.wheel(d, down(VK_CONTROL)))
             }
-            WM_KEYDOWN => go(h, |u| u.key(w.0 as u16, down(VK_CONTROL), down(VK_SHIFT))),
+            WM_KEYDOWN => {
+                let typing = |u: &mut Ui| u.focus != Field::None;
+                let before = with(typing);
+                let r = go(h, |u| u.key(w.0 as u16, down(VK_CONTROL), down(VK_SHIFT)));
+                if before == Some(false) && with(typing) == Some(true) {
+                    // The key opened a text field; its character must not end up in there.
+                    let mut m = MSG::default();
+                    let _ = PeekMessageW(&mut m, Some(h), WM_CHAR, WM_CHAR, PM_REMOVE);
+                }
+                r
+            }
             WM_CHAR => {
-                thread_local!(static HIGH: std::cell::Cell<u16> = const { std::cell::Cell::new(0) });
+                thread_local!(static HIGH: Cell<u16> = const { Cell::new(0) });
                 let c = w.0 as u16;
                 if c < 32 || c == 127 {
                     return LRESULT(0);
@@ -504,6 +857,9 @@ extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_DESTROY => {
                 let _ = RevokeDragDrop(h);
+                tray(h, false);
+                a11y::end();
+                let _ = RemovePropW(h, INSTANCE);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -514,7 +870,7 @@ extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 #[cfg(test)]
 mod tests {
-    use super::is_vietnamese;
+    use super::*;
 
     #[test]
     fn only_vietnamese_windows_gets_vietnamese() {
@@ -522,5 +878,17 @@ mod tests {
         for other in [1033, 2057, 1036, 1041] {
             assert!(!is_vietnamese(other)); // en-US, en-GB, fr-FR, ja-JP
         }
+    }
+
+    #[test]
+    fn sha256_matches_the_standard() {
+        assert_eq!(sha256(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn paths_survive_the_hand_over() {
+        let u: Vec<u16> = "C:\\a b\\é.txt\0D:\\x\0".encode_utf16().collect();
+        let c = COPYDATASTRUCT { dwData: HANDOVER, cbData: (u.len() * 2) as u32, lpData: u.as_ptr() as _ };
+        assert_eq!(received(&c), [PathBuf::from("C:\\a b\\é.txt"), PathBuf::from("D:\\x")]);
     }
 }

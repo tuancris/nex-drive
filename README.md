@@ -29,7 +29,7 @@ NexDrive opens in the language you chose in the installer. You can switch betwee
 Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.exe) and run it. It is a single file, and it follows your Windows display language.
 
 > [!NOTE]
-> The files are not code-signed yet, so Windows SmartScreen may warn you. If you downloaded them from this page, choose **More info › Run anyway**. SHA-256 checksums are in `SHA256SUMS.txt` on the [Releases](https://github.com/tuancris/nex-drive/releases/latest) page.
+> The files are not signed with a code signing certificate yet, so Windows SmartScreen may warn you. If you downloaded them from this page, choose **More info › Run anyway**. SHA-256 checksums are in `SHA256SUMS.txt` on the [Releases](https://github.com/tuancris/nex-drive/releases/latest) page.
 
 ## Why NexDrive
 
@@ -41,15 +41,19 @@ Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tua
 
 | | |
 |---|---|
-| 🗂 **Real folders** | Nested folders, drag and drop, rename, stars, trash with undo |
+| 🗂 **Real folders** | Nested folders, rename, stars, trash with undo; drag files in from Explorer and back out |
 | 🖼 **Photos and videos** | Monthly timeline, in-app viewer with zoom; videos stream in your browser without a full download |
 | 📚 **Collections** | Group files from different folders without duplicating data |
 | ⚡ **Parallel transfers** | Several parts of a file move at once; pause and resume, even after restarting the app |
 | 📦 **Large files** | Split automatically above Telegram's limit, then rejoined and verified with BLAKE3 on download |
-| 🔄 **Folder backup** | Choose folders on your PC and new files are uploaded while the app is open |
+| 🔄 **Folder backup** | Choose folders on your PC and new files are uploaded while the app is open or in the tray |
 | 🔐 **End-to-end encryption** | Optional, covers names and contents of new files (Argon2id, XChaCha20-Poly1305) |
 | 📱 **Send from your phone** | Post a file to the NexDrive channel in Telegram and it shows up on your PC |
 | 🔎 **Accent-insensitive search** | Type `cafe` to find `Café` |
+| 👥 **Several accounts** | Sign in to more than one Telegram account; all of them keep syncing and transferring |
+| 🔔 **System tray** | Close the window and transfers go on; optionally start with Windows |
+| ⬆️ **Automatic updates** | Installed copies download new versions and check their signature; you choose when to restart |
+| ♿ **Accessible** | Full keyboard navigation, and names and states for screen readers through UI Automation |
 | 🌗 **Appearance** | Light, dark or match Windows; English and Vietnamese |
 
 <table>
@@ -83,6 +87,12 @@ By default, files sit on Telegram's servers like anything else you post in a cha
 **Where is my session stored?**
 In `%LOCALAPPDATA%\NexDrive`, encrypted with DPAPI for your Windows account. You can sign out in the app or revoke the session from Telegram's Devices screen.
 
+**How do updates work?**
+The app looks at this repository's latest release every few hours. It only runs an installer whose manifest carries a valid Ed25519 signature from the NexDrive release key and whose SHA-256 matches. You can turn the check off in Settings. The portable `NexDrive.exe` tells you about new versions but does not replace itself.
+
+**How do I quit?**
+Closing the window keeps NexDrive in the system tray. Right-click its icon and choose **Quit**, or turn the tray off in Settings.
+
 **Could my account be banned?**
 There is a risk. Telegram monitors accounts that use third-party apps and may ban them for abuse. Use it reasonably, and always keep another copy of important data somewhere else.
 
@@ -98,13 +108,15 @@ Not yet. macOS is planned.
 | `Ctrl` `Shift` `N` | New folder |
 | `F2` / `Delete` | Rename / move to trash |
 | `Enter` or `Space` | Open |
+| `Tab` / `Shift` `Tab` | Move between controls |
+| `Shift` `F10` or Menu key | Menu for the selected item |
 | `F5` | Sync now |
 
 ## Status
 
 NexDrive is an early release. Start with files you can afford to lose, and [open an issue](https://github.com/tuancris/nex-drive/issues) if something breaks.
 
-Not available yet: code signing, automatic updates, running in the system tray, multiple accounts, screen reader support.
+Not available yet: a code signing certificate, macOS.
 
 ## For developers
 
@@ -134,6 +146,12 @@ The API key is not in the source code, so a build you make yourself asks for one
 $env:NEXDRIVE_API_ID = "…"
 $env:NEXDRIVE_API_HASH = "…"
 powershell -ExecutionPolicy Bypass -File tools\release.ps1   # creates dist\NexDrive-Setup.exe and dist\NexDrive.exe
+```
+
+The script also signs the update manifest. In a fork, create your own key first and point `MANIFEST` and `PAGE` in `app/src/update.rs` to your repository:
+
+```powershell
+cargo run -p nexdrive --example sign_update -- keygen $HOME\.nexdrive\update.key assets\update.pub
 ```
 
 Never commit these values. A key embedded in an executable can still be extracted by someone with the right skills.

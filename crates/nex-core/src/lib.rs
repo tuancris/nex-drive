@@ -5,6 +5,7 @@ pub mod engine;
 pub mod lang;
 pub mod local;
 pub mod model;
+pub mod reader;
 pub mod remote;
 pub mod store;
 pub mod stream;

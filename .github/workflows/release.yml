@@ -15,7 +15,7 @@ jobs:
         with:
           ref: download
       - run: sha256sum -c SHA256SUMS.txt
-      - run: gh release create "$TAG" NexDrive-Setup.exe NexDrive.exe SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "NexDrive $TAG" --notes-file "notes/$TAG.md"
+      - run: gh release create "$TAG" NexDrive-Setup.exe NexDrive.exe update.json SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "NexDrive $TAG" --notes-file "notes/$TAG.md"
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}

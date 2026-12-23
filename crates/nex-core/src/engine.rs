@@ -40,6 +40,8 @@ pub enum Cmd {
     BackupDel(i64),
     BackupNow,
     Sync,
+    /// Reports the whole state again, for a UI that has just switched to this account.
+    Refresh,
     Rebuild,
     SetKey(String),
     Logout,
@@ -515,6 +517,10 @@ impl Inner {
             }
             Cmd::BackupNow => self.scan_backups()?,
             Cmd::Sync => self.sync_now.notify_one(),
+            Cmd::Refresh => {
+                self.changed();
+                self.transfers_dirty.store(true, Ordering::Relaxed);
+            }
             Cmd::SetKey(_) | Cmd::Fetch { .. } | Cmd::Thumb(_) | Cmd::Stream(_) | Cmd::Rebuild | Cmd::Logout => unreachable!(),
         }
         Ok(())
@@ -616,7 +622,7 @@ pub(crate) fn free_path(p: &Path, taken: &HashSet<String>) -> PathBuf {
 /// Handle the UI uses to send commands. Dropping it stops all background tasks.
 pub struct Engine {
     pub inner: Arc<Inner>,
-    rt: Handle,
+    pub(crate) rt: Handle,
     tasks: Vec<AbortHandle>,
 }
 

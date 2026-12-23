@@ -447,8 +447,6 @@ impl Remote for Vault {
         self.max_parts
     }
     async fn logout(&self) {
-        let _ = self.tg.call(&f::auth::LogOut {}).await;
-        self.tg.session.forget();
-        self.tg.close();
+        self.tg.logout().await;
     }
 }

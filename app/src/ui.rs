@@ -1,12 +1,15 @@
 //! State and main screen. The UI is redrawn from scratch every frame; hit areas are recorded while drawing.
-use crate::account::{self, Config, Msg, Post};
+use crate::a11y::Stop;
+use crate::account::{self, Config, DEMO, Msg, Post, Saved, Who};
 use crate::edit::Edit;
 use crate::gfx::*;
 use crate::theme::{self, Theme, cat_style};
+use crate::update;
 use crate::win;
+use accesskit::Role;
 use nex_core::lang::t;
 use nex_core::*;
-use nex_telegram::{Account, LoginIn, LoginOut};
+use nex_telegram::{LoginIn, LoginOut};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -96,6 +99,16 @@ pub enum Act {
     Web(&'static str),
     Undo(Vec<Op>),
     Reveal(PathBuf),
+    AccountMenu,
+    Switch(i64),
+    AddAccount,
+    LoginCancel,
+    Tray(bool),
+    Autostart(bool),
+    AutoUpdate(bool),
+    UpdateCheck,
+    UpdateInstall,
+    UpdatePage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -207,6 +220,20 @@ struct Hit {
     act: Act,
 }
 
+/// One account. All of them keep syncing, transferring and backing up; [`Ui`] mirrors the one on screen.
+pub struct Slot {
+    pub acc: Saved,
+    pub engine: Option<Arc<Engine>>,
+    pub transfers: TransferList,
+    sync: (bool, Option<String>),
+    key_missing: bool,
+}
+impl Slot {
+    fn new(acc: Saved) -> Self {
+        Slot { acc, engine: None, transfers: TransferList::default(), sync: (false, None), key_missing: false }
+    }
+}
+
 pub struct Ui {
     pub hwnd: HWND,
     pub g: Gfx,
@@ -218,10 +245,16 @@ pub struct Ui {
     pub login: Option<UnboundedSender<LoginIn>>,
     pub login_err: String,
     pub busy: bool,
-    pub engine: Option<Engine>,
-    pub acc: Option<Account>,
+    pub slots: Vec<Slot>,
+    /// Ticket of the sign-in in progress; messages from cancelled ones are told apart by it.
+    ticket: Who,
+    pub engine: Option<Arc<Engine>>,
+    pub acc: Option<Saved>,
     pub demo: bool,
-    leaving: bool,
+    /// Accounts the user asked to sign out of, as opposed to sessions revoked from elsewhere.
+    leaving: HashSet<i64>,
+    pub update: update::State,
+    next_check: Instant,
     pub start_files: Vec<PathBuf>,
 
     pub view: View,
@@ -278,6 +311,13 @@ pub struct Ui {
     tip: Option<(R, String)>,
     tip_at: (R, Instant),
     pub anim: bool,
+    /// Controls in the top layer, in Tab order, also read by screen readers.
+    pub stops: Vec<Stop>,
+    /// Text in the top layer, for screen readers.
+    pub says: Vec<(R, String)>,
+    /// Control reached with Tab. `None` while the file list or a text field has the keyboard.
+    pub kf: Option<Act>,
+    pub settings_h: f32,
 }
 
 impl Ui {
@@ -297,10 +337,14 @@ impl Ui {
             login: None,
             login_err: String::new(),
             busy: false,
+            slots: vec![],
+            ticket: -1,
             engine: None,
             acc: None,
             demo,
-            leaving: false,
+            leaving: HashSet::new(),
+            update: update::State::Idle,
+            next_check: Instant::now() + Duration::from_secs(15),
             start_files,
             view: View::Folder(String::new()),
             back: vec![],
@@ -353,10 +397,14 @@ impl Ui {
             tip: None,
             tip_at: (R::default(), Instant::now()),
             anim: false,
+            stops: vec![],
+            says: vec![],
+            kf: None,
+            settings_h: 900.0,
             cfg,
         };
         ui.retheme();
-        ui.connect();
+        ui.start();
         Ok(ui)
     }
 
@@ -369,23 +417,115 @@ impl Ui {
         win::dark_frame(self.hwnd, dark);
     }
 
+    /// Opens every known account, or the sign-in screen if there is none.
+    fn start(&mut self) {
+        if self.demo {
+            self.screen = Screen::Boot(String::new());
+            account::start_demo(&self.rt, self.post.of(DEMO));
+            return;
+        }
+        // Without its session file an account has to sign in again; its local data is kept for that.
+        self.cfg.accounts.retain(|a| account::session_of(a.id).exists());
+        let Some(creds) = self.cfg.creds().filter(|_| !self.cfg.accounts.is_empty()) else { return self.connect() };
+        self.screen = Screen::Boot(t("Đang kết nối Telegram…", "Connecting to Telegram…").into());
+        for a in self.cfg.accounts.clone() {
+            self.slots.push(Slot::new(a.clone()));
+            account::start_known(&self.rt, self.post.clone(), creds.clone(), a);
+        }
+    }
+
+    /// Shows the sign-in screen for a new account.
     pub fn connect(&mut self) {
         self.login = None;
         self.login_err.clear();
         self.busy = false;
+        self.focus = Field::None;
         if self.demo {
-            self.screen = Screen::Boot(String::new());
-            account::start_demo(&self.rt, self.post.clone());
-        } else if self.cfg.creds().is_some() {
+            self.start();
+        } else if let Some(creds) = self.cfg.creds() {
+            self.ticket -= 1;
             self.screen = Screen::Boot(t("Đang kết nối Telegram…", "Connecting to Telegram…").into());
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             self.login = Some(tx);
-            account::start_telegram(&self.rt, self.post.clone(), self.cfg.clone(), rx);
+            let known = self.slots.iter().map(|s| s.acc.id).collect();
+            account::start_login(&self.rt, self.post.of(self.ticket), creds, known, rx);
         } else {
             self.fa = Edit::new("api_id");
             self.fb = Edit::new("api_hash");
             self.screen = Screen::Setup;
         }
+    }
+
+    /// Puts an account on screen. The previous one keeps working in the background.
+    fn activate(&mut self, id: i64) {
+        let Some(s) = self.slots.iter().find(|s| s.acc.id == id && s.engine.is_some()) else { return };
+        self.engine = s.engine.clone();
+        self.acc = Some(s.acc.clone());
+        self.transfers = s.transfers.clone();
+        self.sync = s.sync.clone();
+        self.key_missing = s.key_missing;
+        self.login = None;
+        self.busy = false;
+        self.panel = false;
+        self.focus = Field::None;
+        self.kf = None;
+        self.modal = None;
+        self.menu = None;
+        self.viewer = None;
+        self.opening = None;
+        self.thumbs.clear();
+        self.back.clear();
+        self.albums.clear();
+        self.backups.clear();
+        self.stats = Stats::default();
+        self.search.set("");
+        self.screen = Screen::Main;
+        self.set_view(View::Folder(String::new()), 0.0);
+        self.send(Cmd::Refresh);
+        if self.cfg.current != id {
+            self.cfg.current = id;
+            self.cfg.save();
+        }
+        if self.key_missing {
+            self.ask_key(false);
+        }
+        let f = std::mem::take(&mut self.start_files);
+        self.upload(f, String::new());
+    }
+    fn is_active(&self, who: Who) -> bool {
+        self.acc.as_ref().is_some_and(|a| a.id == who)
+    }
+    /// Another account can be shown, so signing in may be cancelled.
+    pub fn can_return(&self) -> bool {
+        self.slots.iter().any(|s| s.engine.is_some())
+    }
+
+    /// Files handed over by a second launch of the app or by "Send to".
+    pub fn receive(&mut self, f: Vec<PathBuf>) {
+        if self.engine.is_some() { self.upload(f, String::new()) } else { self.start_files.extend(f) }
+    }
+    pub fn send_all(&self, c: Cmd) {
+        for e in self.slots.iter().filter_map(|s| s.engine.as_ref()) {
+            e.send(c.clone())
+        }
+    }
+    /// (files waiting or moving, files paused) over all accounts.
+    pub fn load(&self) -> (usize, usize) {
+        let sum = |f: fn(&TransferList) -> usize| self.slots.iter().map(|s| f(&s.transfers)).sum();
+        (sum(|l| (l.active + l.queued) as usize), sum(|l| l.paused as usize))
+    }
+
+    /// Called several times a second while the app runs, even when the window is hidden.
+    pub fn tick(&mut self) {
+        let on = self.cfg.updates.unwrap_or(true) && (!self.demo || std::env::var_os("NEXDRIVE_UPDATE_URL").is_some());
+        if on && Instant::now() >= self.next_check && !matches!(self.update, update::State::Ready(_) | update::State::Loading(..)) {
+            self.check_updates();
+        }
+    }
+    fn check_updates(&mut self) {
+        self.next_check = Instant::now() + Duration::from_secs(6 * 3600);
+        self.update = update::State::Checking;
+        update::check(self.post.clone());
     }
 
     pub fn send(&self, c: Cmd) {
@@ -408,28 +548,52 @@ impl Ui {
     // ---- events from the core ----
 
     pub fn pump(&mut self) {
-        for m in self.post.take() {
+        for (who, m) in self.post.take() {
+            let here = self.is_active(who);
             match m {
-                Msg::Connecting => self.screen = Screen::Boot(t("Đang chuẩn bị kho của bạn…", "Preparing your vault…").into()),
-                Msg::Failed(e) => {
+                Msg::Update(u) => {
+                    if let update::State::Ready(f) = &u
+                        && !win::visible(self.hwnd)
+                    {
+                        let v = format!("NexDrive {} {}", f.version, t("đã sẵn sàng", "is ready"));
+                        win::notify(self.hwnd, &v, t("Mở NexDrive rồi bấm Cập nhật.", "Open NexDrive and click Update."));
+                    }
+                    self.update = u;
+                }
+                Msg::Connecting if who == self.ticket => {
+                    self.screen = Screen::Boot(t("Đang chuẩn bị kho của bạn…", "Preparing your vault…").into())
+                }
+                Msg::Failed(e) if who == self.ticket || self.engine.is_none() => {
                     self.busy = false;
                     self.screen = Screen::Boot(e)
                 }
-                Msg::Login(o) => self.on_login(o),
+                Msg::Login(o) if who == self.ticket => self.on_login(o),
+                Msg::Connecting | Msg::Failed(_) | Msg::Login(_) => {}
+                Msg::Same(id) => {
+                    self.activate(id);
+                    self.toast(true, t("Tài khoản này đã có trong app", "This account is already in the app"), None);
+                }
                 Msg::Ready(e, a) => {
-                    self.engine = Some(e);
-                    self.acc = Some(a);
-                    if !self.demo {
-                        self.cfg = Config::load();
+                    let id = a.id;
+                    if !self.slots.iter().any(|s| s.acc.id == id) {
+                        self.slots.push(Slot::new(a.clone()));
+                        if id != DEMO {
+                            self.cfg.accounts.retain(|x| x.id != id);
+                            self.cfg.accounts.push(a);
+                            self.cfg.wipe.retain(|w| *w != id);
+                            self.cfg.save();
+                        }
                     }
-                    self.screen = Screen::Main;
-                    self.focus = Field::None;
-                    self.reload();
-                    let f = std::mem::take(&mut self.start_files);
-                    if !f.is_empty() {
-                        self.send(Cmd::Upload { paths: f, parent: String::new() });
+                    if let Some(s) = self.slots.iter_mut().find(|s| s.acc.id == id) {
+                        s.engine = Some(e);
+                    }
+                    let signed_in = who == self.ticket;
+                    let known = self.slots.iter().any(|s| s.acc.id == self.cfg.current);
+                    if signed_in || (self.engine.is_none() && (id == self.cfg.current || !known)) {
+                        self.activate(id);
                     }
                 }
+                Msg::Thumb(..) | Msg::Preview(..) if !here => {}
                 Msg::Thumb(id, p) => {
                     let t = p.and_then(|p| self.g.bitmap(&p)).map_or(Thumb::No, Thumb::Yes);
                     self.thumbs.insert(id, (t, self.frame));
@@ -442,7 +606,11 @@ impl Ui {
                         }
                     }
                 }
-                Msg::Core(e) => self.on_core(e),
+                Msg::Core(e) => {
+                    if self.track(who, &e) && here {
+                        self.on_core(e)
+                    }
+                }
             }
         }
         win::redraw(self.hwnd);
@@ -481,6 +649,89 @@ impl Ui {
                 }
                 self.login_err = e
             }
+        }
+    }
+
+    /// Keeps the state of every account up to date, on screen or not. `false` if the event is fully handled.
+    fn track(&mut self, who: Who, e: &Event) -> bool {
+        let here = self.is_active(who);
+        let many = self.slots.len() > 1;
+        let hidden = !win::visible(self.hwnd);
+        let Some(s) = self.slots.iter_mut().find(|s| s.acc.id == who) else { return false };
+        let name = s.acc.name.clone();
+        match e {
+            Event::Transfers(l) => {
+                let was = s.transfers.active + s.transfers.queued;
+                s.transfers = l.clone();
+                if was > 0 && l.active + l.queued == 0 && l.paused == 0 {
+                    let title = if many { format!("NexDrive · {name}") } else { "NexDrive".into() };
+                    let text = if l.failed > 0 {
+                        format!("{} {}", l.failed, t("file lỗi, mở app để thử lại", "failed, open the app to retry"))
+                    } else {
+                        t("Đã truyền xong mọi file", "All transfers finished").into()
+                    };
+                    if hidden {
+                        win::notify(self.hwnd, &title, &text);
+                    } else if !here {
+                        self.toast(l.failed == 0, &format!("{name}: {text}"), None);
+                    }
+                }
+                win::tray_tip(self.hwnd, self.load().0);
+            }
+            Event::Sync { busy, error } => s.sync = (*busy, error.clone().or(if *busy { s.sync.1.take() } else { None })),
+            Event::NeedKey(_) => {
+                s.key_missing = true;
+                s.sync = (false, Some(t("Kho đang khoá", "Vault locked").into()));
+            }
+            Event::KeyReady => s.key_missing = false,
+            Event::Toast { ok: false, text } if !here => self.toast(false, &format!("{name}: {text}"), None),
+            Event::LoggedOut => {
+                self.logged_out(who);
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn logged_out(&mut self, id: i64) {
+        let here = self.is_active(id);
+        let asked = self.leaving.remove(&id);
+        let name = self.slots.iter().find(|s| s.acc.id == id).map_or(String::new(), |s| s.acc.name.clone());
+        // Dropping the last handle stops the engine and closes its database.
+        self.slots.retain(|s| s.acc.id != id);
+        if here {
+            self.engine = None;
+            self.acc = None;
+        }
+        if id == DEMO {
+            self.demo = false;
+        } else {
+            self.cfg.accounts.retain(|a| a.id != id);
+            if asked {
+                self.cfg.wipe.push(id);
+            } else {
+                let _ = std::fs::remove_file(account::session_of(id));
+            }
+            self.cfg.save();
+            self.cfg.wipe();
+        }
+        if !here {
+            return self.toast(false, &format!("{name}: {}", t("đã đăng xuất", "signed out")), None);
+        }
+        self.items = Default::default();
+        self.sel.clear();
+        self.thumbs.clear();
+        self.back.clear();
+        self.view = View::Folder(String::new());
+        self.viewer = None;
+        self.modal = None;
+        match self.slots.iter().find(|s| s.engine.is_some()).map(|s| s.acc.id) {
+            Some(next) => self.activate(next),
+            None => self.connect(),
+        }
+        if !asked && id != DEMO {
+            self.toast(false, &format!("{name}: {}", t("phiên đăng nhập đã hết hạn", "session expired")), None);
         }
     }
 
@@ -579,29 +830,7 @@ impl Ui {
                 self.busy = false;
                 self.toast(ok, &text, None)
             }
-            Event::LoggedOut => {
-                let id = self.cfg.account.take().map(|a| a.id);
-                if self.leaving {
-                    self.cfg.wipe.extend(id);
-                } else {
-                    let _ = std::fs::remove_file(account::root().join("telegram.session"));
-                }
-                self.leaving = false;
-                self.cfg.save();
-                self.engine = None;
-                self.acc = None;
-                self.demo = false;
-                self.items = Default::default();
-                self.sel.clear();
-                self.thumbs.clear();
-                self.back.clear();
-                self.view = View::Folder(String::new());
-                self.viewer = None;
-                self.modal = None;
-                self.cfg.wipe();
-                self.connect();
-            }
-            Event::Thumb { .. } => {}
+            Event::Thumb { .. } | Event::LoggedOut => {}
         }
     }
 
@@ -921,7 +1150,7 @@ impl Ui {
             ),
             Act::Logout => {
                 self.modal = None;
-                self.leaving = !self.demo;
+                self.leaving.extend(self.acc.as_ref().map(|a| a.id));
                 self.screen = Screen::Boot(t("Đang đăng xuất…", "Signing out…").into());
                 self.send(Cmd::Logout);
             }
@@ -994,6 +1223,59 @@ impl Ui {
                 self.connect();
             }
             Act::Web(u) => win::shell_open(self.hwnd, u),
+            Act::AccountMenu => {
+                let cur = self.acc.as_ref().map(|a| a.id);
+                let mut items: Vec<_> = self
+                    .slots
+                    .iter()
+                    .map(|s| mi(if Some(s.acc.id) == cur { '\u{E73E}' } else { '\u{E77B}' }, &s.acc.name, Act::Switch(s.acc.id)))
+                    .collect();
+                if !self.demo {
+                    items.push(None);
+                    items.push(mi('\u{E710}', t("Thêm tài khoản", "Add account"), Act::AddAccount));
+                }
+                items.push(mi('\u{E713}', t("Cài đặt", "Settings"), Act::Settings));
+                items.push(md('\u{F3B1}', t("Đăng xuất", "Sign out"), Act::LogoutAsk));
+                self.menu = Some(Menu { x: 10.0, y: self.h - 70.0 - items.len() as f32 * 34.0, items });
+            }
+            Act::Switch(id) => {
+                if !self.is_active(id) {
+                    self.activate(id)
+                }
+            }
+            Act::AddAccount => {
+                self.modal = None;
+                self.connect();
+            }
+            Act::LoginCancel => {
+                // Closing the channel stops the sign-in task.
+                self.login = None;
+                self.ticket -= 1;
+                let id = self.acc.as_ref().map(|a| a.id).or(self.slots.iter().find(|s| s.engine.is_some()).map(|s| s.acc.id));
+                if let Some(id) = id {
+                    self.activate(id)
+                }
+            }
+            Act::Tray(on) => {
+                self.cfg.tray = Some(on);
+                self.cfg.save();
+                win::tray(self.hwnd, on);
+            }
+            Act::Autostart(on) => win::set_autostart(on),
+            Act::AutoUpdate(on) => {
+                self.cfg.updates = Some(on);
+                self.cfg.save();
+            }
+            Act::UpdateCheck => self.check_updates(),
+            Act::UpdateInstall => {
+                if let update::State::Ready(f) = self.update.clone() {
+                    match update::install(&f) {
+                        Ok(()) => self.toast(true, t("Đang cập nhật, app sẽ tự mở lại", "Updating, the app will reopen by itself"), None),
+                        Err(e) => self.update = update::State::Failed(e.to_string()),
+                    }
+                }
+            }
+            Act::UpdatePage => win::shell_open(self.hwnd, update::PAGE),
         }
     }
 
@@ -1169,6 +1451,7 @@ impl Ui {
     }
 
     pub fn mouse_down(&mut self, ctrl: bool, shift: bool, double: bool) {
+        self.kf = None;
         self.down = self.m;
         self.blink = Instant::now();
         let Some(a) = self.hit().cloned() else {
@@ -1266,6 +1549,7 @@ impl Ui {
                     self.scroll_to += 24.0;
                 }
             }
+            Drag::Items if !(0.0..self.w).contains(&self.m.0) || !(0.0..self.h).contains(&self.m.1) => win::drag_out(self.hwnd),
             Drag::Bar { grab } => {
                 let c = self.content();
                 let (_, th, _) = self.bar();
@@ -1288,6 +1572,19 @@ impl Ui {
             }
             _ => {}
         }
+    }
+
+    /// What to hand to other programs when a drag leaves the window.
+    pub fn drag_files(&self) -> Option<(Arc<Engine>, Vec<Id>)> {
+        let ids = self.targets();
+        (self.drag == Drag::Items && !ids.is_empty()).then(|| Some((self.engine.clone()?, ids)))?
+    }
+    /// The pointer came back over the window during such a drag: does this spot accept the files?
+    pub fn can_drop(&self) -> bool {
+        self.hit().is_some_and(|a| self.drop_ops(a, self.targets()).is_some())
+    }
+    pub fn end_drag(&mut self) {
+        self.drag = Drag::None;
     }
 
     pub fn mouse_up(&mut self) {
@@ -1401,6 +1698,18 @@ impl Ui {
         let k = vk;
         let ch = |c: char| ctrl && k == c as u16;
         self.blink = Instant::now();
+        if k == TAB && !ctrl {
+            return self.step_focus(!shift);
+        }
+        if self.menu.is_some() && matches!(k, UP | DOWN) {
+            return self.step_focus(k == DOWN);
+        }
+        if self.focus == Field::None
+            && matches!(k, ENTER | SPACE)
+            && let Some(a) = self.kf.clone().filter(|a| self.stops.iter().any(|s| s.act == *a))
+        {
+            return self.act(a);
+        }
         if self.focus != Field::None {
             let search = self.focus == Field::Search;
             let mut changed = false;
@@ -1438,10 +1747,6 @@ impl Ui {
                 return;
             }
             match k {
-                TAB if matches!(self.screen, Screen::Setup) || matches!(self.modal, Some(Modal::Key { create: true, .. })) => {
-                    self.focus = if self.focus == Field::A { Field::B } else { Field::A };
-                    return;
-                }
                 ENTER => {
                     return match self.screen {
                         Screen::Setup => self.act(Act::Setup),
@@ -1458,6 +1763,9 @@ impl Ui {
             }
         }
         if !matches!(self.screen, Screen::Main) {
+            if k == ESC && self.login.is_some() && self.can_return() {
+                self.act(Act::LoginCancel);
+            }
             return;
         }
         if self.menu.is_some() {
@@ -1536,6 +1844,73 @@ impl Ui {
             _ => {}
         }
     }
+    /// Moves the keyboard to the next control. The file list counts as one stop, where the arrow keys take over.
+    fn step_focus(&mut self, fwd: bool) {
+        let list = matches!(self.screen, Screen::Main) && self.modal.is_none() && self.menu.is_none() && self.viewer.is_none();
+        let mut v: Vec<Option<Act>> = if list { vec![None] } else { vec![] };
+        for s in &self.stops {
+            let a = Some(s.act.clone());
+            if !matches!(s.act, Act::Item(_) | Act::Check(_)) && !v.contains(&a) {
+                v.push(a);
+            }
+        }
+        if v.is_empty() {
+            return;
+        }
+        let now = if self.focus != Field::None { Some(Act::Focus(self.focus)) } else { self.kf.clone() };
+        let n = v.len();
+        let i = match v.iter().position(|a| *a == now) {
+            Some(i) => (i + if fwd { 1 } else { n - 1 }) % n,
+            None => if fwd { 0 } else { n - 1 },
+        };
+        self.set_focus(v[i].clone());
+    }
+    pub fn set_focus(&mut self, a: Option<Act>) {
+        self.focus = Field::None;
+        self.kf = None;
+        match a {
+            Some(Act::Focus(f)) => {
+                self.focus = f;
+                if let Some((e, _)) = self.field() {
+                    e.select_all();
+                }
+            }
+            Some(Act::Item(i)) => self.pick(i),
+            a => self.kf = a,
+        }
+        // Bring a control that is scrolled out of a dialog back into view.
+        let now = if self.focus != Field::None { Some(Act::Focus(self.focus)) } else { self.kf.clone() };
+        if self.modal.is_some()
+            && let Some(s) = self.stops.iter().find(|s| Some(&s.act) == now.as_ref())
+            && let Some(c) = s.clip
+        {
+            self.modal_scroll += (s.q.bottom() + 12.0 - c.bottom()).max(0.0) - (c.y + 12.0 - s.q.y).max(0.0);
+            self.modal_scroll = self.modal_scroll.max(0.0);
+        }
+    }
+    pub fn pick(&mut self, i: usize) {
+        if let Some(it) = self.items.get(i) {
+            self.sel = HashSet::from([it.id.clone()]);
+            self.cur = Some(i);
+            self.anchor = i;
+        }
+    }
+    pub fn cursor(&self) -> Option<usize> {
+        self.cur
+    }
+    /// Menu key or Shift+F10.
+    pub fn menu_key(&mut self) {
+        let Some(i) = self.cur.filter(|_| matches!(self.screen, Screen::Main) && self.modal.is_none() && self.viewer.is_none()) else { return };
+        let at = self.stops.iter().find(|s| s.act == Act::Item(i)).map(|s| (s.q.x + 24.0, s.q.y + 24.0));
+        if self.items.get(i).is_some_and(|x| !self.sel.contains(&x.id)) {
+            self.pick(i);
+        }
+        self.item_menu();
+        if let (Some(m), Some(at)) = (&mut self.menu, at) {
+            (m.x, m.y) = at;
+        }
+    }
+
     /// The item directly above or below in the grid.
     fn vertical(&self, i: usize, down: bool) -> usize {
         let rows: Vec<(usize, usize)> = self
@@ -1574,6 +1949,22 @@ impl Ui {
             self.hits.push(Hit { q, act });
         }
     }
+    /// A control with a name: clickable, reachable with Tab and visible to screen readers.
+    pub fn ctl(&mut self, q: R, act: Act, role: Role, name: &str, on: Option<bool>) {
+        self.stops.push(Stop { q, clip: self.clip, act: act.clone(), role, name: name.into(), on });
+        self.on(q, act);
+    }
+    pub fn say(&mut self, q: R, s: &str) {
+        if !s.is_empty() {
+            self.says.push((q, s.into()));
+        }
+    }
+    fn layer(&mut self, n: u8) {
+        self.level = n;
+        self.hits.clear();
+        self.stops.clear();
+        self.says.clear();
+    }
     pub fn push_clip(&mut self, q: R) {
         self.g.clip(q);
         self.clip = Some(q);
@@ -1589,7 +1980,7 @@ impl Ui {
             self.tip = Some((q, tip.into()));
         }
         self.g.icon(i, q, 15.0, c);
-        self.on(q, act);
+        self.ctl(q, act, Role::Button, tip, None);
     }
     /// `main`: primary button with a filled background; `danger`: delete button.
     pub fn button(&mut self, q: R, icon: Option<char>, s: &str, main: bool, danger: bool, act: Act) {
@@ -1617,7 +2008,7 @@ impl Ui {
             self.g.icon(i, r(x - 2.0, q.y, 20.0, q.h), 14.0, fg);
         }
         self.g.text(s, r(x + iw, q.y, (q.right() - x - iw).max(0.0), q.h), 13.5, Wt::Semi, Al::L, fg);
-        self.on(q, act);
+        self.ctl(q, act, Role::Button, s, None);
     }
     pub fn logo(&mut self, q: R) {
         let th = self.th;
@@ -1644,10 +2035,9 @@ impl Ui {
                 self.view_item(v.item);
             }
         }
-        self.hits.clear();
+        self.layer(0);
         self.tip = None;
         self.clip = None;
-        self.level = 0;
         if matches!(self.screen, Screen::Main) {
             self.main();
         } else {
@@ -1655,22 +2045,26 @@ impl Ui {
         }
         self.caption();
         if self.viewer.is_some() {
-            self.level = 1;
-            self.hits.clear();
+            self.layer(1);
             self.draw_viewer();
         }
         if self.modal.is_some() {
-            self.level = 2;
-            self.hits.clear();
+            self.layer(2);
             let all = r(0.0, 0.0, self.w, self.h);
             self.g.fill(all, C(0x05070C, if th.dark { 0.6 } else { 0.38 }));
             self.on(all, Act::CloseModal);
             self.draw_modal();
         }
         if self.menu.is_some() {
-            self.level = 3;
-            self.hits.clear();
+            self.layer(3);
             self.draw_menu();
+        }
+        // A control that is gone cannot keep the keyboard.
+        if self.kf.is_some() {
+            match self.stops.iter().find(|s| Some(&s.act) == self.kf.as_ref()).map(|s| s.q) {
+                Some(q) => self.g.stroke(q.inset(-2.0), 9.0, th.accent, 2.0),
+                None => self.kf = None,
+            }
         }
         self.draw_toasts();
         self.draw_float();
@@ -1704,11 +2098,12 @@ impl Ui {
                 self.g.fill(q, if i == 0 { C(0xC42B1C, 1.0) } else { th.hover });
             }
             self.g.icon(g, q, 10.0, if hot && i == 0 { C(0xFFFFFF, 1.0) } else { th.text });
-            self.on(q, a);
+            let name = [t("Đóng", "Close"), t("Phóng to", "Maximize"), t("Thu nhỏ", "Minimize")][i];
+            self.ctl(q, a, Role::Button, name, None);
         }
     }
 
-    fn content(&self) -> R {
+    pub fn content(&self) -> R {
         r(SW, TB + BAR, self.w - SW, self.h - TB - BAR)
     }
     /// (needs a scrollbar, thumb height, thumb position)
@@ -1759,7 +2154,7 @@ impl Ui {
         let tw = if tail.is_empty() { 0.0 } else { self.g.width(tail, 12.0, Wt::Normal) + 6.0 };
         self.g.text(s, r(q.x + 38.0, q.y, q.w - 48.0 - tw, q.h), 13.5, if on { Wt::Semi } else { Wt::Normal }, Al::L, th.text);
         self.g.text(tail, r(q.x, q.y, q.w - 10.0, q.h), 12.0, Wt::Normal, Al::R, th.sub);
-        self.on(q, a);
+        self.ctl(q, a, Role::Tab, s, Some(on));
     }
 
     fn sidebar(&mut self) {
@@ -1782,7 +2177,12 @@ impl Ui {
         self.g.text(t("Bộ sưu tập", "Collections"), r(20.0, y, 150.0, 24.0), 12.0, Wt::Semi, Al::L, th.sub);
         self.icon_btn(r(SW - 40.0, y - 2.0, 28.0, 28.0), '\u{E710}', t("Bộ sưu tập mới", "New collection"), Act::NewAlbum, th.sub);
         y += 28.0;
-        let foot = 116.0;
+        let ready = match &self.update {
+            update::State::Ready(f) => Some((f.version.clone(), Act::UpdateInstall)),
+            update::State::Page(v) => Some((v.clone(), Act::UpdatePage)),
+            _ => None,
+        };
+        let foot = if ready.is_some() { 162.0 } else { 116.0 };
         let area = r(0.0, y, SW, (self.h - foot - y).max(0.0));
         let albums = self.albums.clone();
         self.side_scroll = self.side_scroll.min((albums.len() as f32 * 36.0 - area.h).max(0.0));
@@ -1808,6 +2208,13 @@ impl Ui {
         // Storage in use, colored by file type.
         let y = self.h - foot;
         self.g.line(14.0, y, SW - 14.0, y, th.line.a(0.7), 1.0);
+        let y = if let Some((v, a)) = ready {
+            let s = format!("{} {v}", t("Cập nhật lên", "Update to"));
+            self.button(r(14.0, y + 10.0, SW - 28.0, 36.0), Some('\u{E896}'), &s, true, false, a);
+            y + 46.0
+        } else {
+            y
+        };
         let unit = t("file", if self.stats.files == 1 { "file" } else { "files" });
         let s = format!("{} · {} {unit}", human(self.stats.bytes), self.stats.files);
         self.g.text(&s, r(18.0, y + 10.0, SW - 36.0, 20.0), 12.5, Wt::Normal, Al::L, th.sub);
@@ -1833,10 +2240,29 @@ impl Ui {
         let ini: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
         self.g.text(&ini, r(q.x + 8.0, q.y + 8.0, 32.0, 32.0), 14.0, Wt::Bold, Al::C, C(0xFFFFFF, 1.0));
         self.g.text(&name, r(q.x + 50.0, q.y + 6.0, q.w - 86.0, 18.0), 13.0, Wt::Semi, Al::L, th.text);
-        let sub = if self.demo { t("Chạy thử trên máy", "Local demo") } else { "Telegram" };
+        let n = self.slots.len();
+        let sub = match (self.demo, n) {
+            (true, _) => t("Chạy thử trên máy", "Local demo").to_string(),
+            (_, 0 | 1) => "Telegram".into(),
+            _ => format!("Telegram · {n} {}", t("tài khoản", "accounts")),
+        };
+        let sub = &sub;
         self.g.text(sub, r(q.x + 50.0, q.y + 24.0, q.w - 86.0, 16.0), 12.0, Wt::Normal, Al::L, th.sub);
-        self.g.icon('\u{E713}', r(q.right() - 34.0, q.y, 26.0, q.h), 14.0, th.sub);
-        self.on(q, Act::Settings);
+        self.ctl(q, Act::AccountMenu, Role::Button, &format!("{}: {name}", t("Tài khoản", "Account")), None);
+        self.icon_btn(r(q.right() - 38.0, q.y + 8.0, 32.0, 32.0), '\u{E713}', t("Cài đặt", "Settings"), Act::Settings, th.sub);
+    }
+
+    /// Notifications on screen, which screen readers announce.
+    pub fn notices(&self) -> Vec<String> {
+        self.toasts.iter().map(|t| t.text.clone()).collect()
+    }
+
+    /// Frees graphics memory while the window is hidden in the tray.
+    pub fn rest(&mut self) {
+        self.thumbs.clear();
+        self.viewer = None;
+        self.menu = None;
+        self.g.release();
     }
 
     fn has_transfers(&self) -> bool {
@@ -1850,7 +2276,7 @@ impl Ui {
         let q = r(SW + 16.0, 7.0, (self.w - SW - 330.0).clamp(160.0, 460.0), 34.0);
         let (f, c) = (self.focus == Field::Search, self.caret());
         self.search.draw(&mut self.g, &th, q, f, c);
-        self.on(q, Act::Focus(Field::Search));
+        self.ctl(q, Act::Focus(Field::Search), Role::SearchInput, t("Tìm file", "Search files"), None);
         if !self.search.text.is_empty() {
             self.icon_btn(r(q.right() - 32.0, q.y + 4.0, 26.0, 26.0), '\u{E8BB}', t("Xoá tìm kiếm", "Clear search"), Act::ClearSearch, th.sub);
         }
@@ -1912,7 +2338,9 @@ impl Ui {
                     let c = if self.drag == Drag::Items { th.accent.a(0.35) } else { th.hover };
                     self.g.round(q, 7.0, c);
                 }
-                self.on(q, a);
+                self.ctl(q, a, Role::Link, &s, None);
+            } else {
+                self.say(q, &s);
             }
             self.g.text(&s, r(q.x + 7.0, q.y, q.w - 8.0, q.h), 17.0, Wt::Semi, Al::L, if last { th.text } else { th.sub });
             x += w;
@@ -2075,6 +2503,7 @@ impl Ui {
         self.g.circle(cx, y, 44.0, th.accent.a(0.12));
         self.g.icon(icon, r(cx - 44.0, y - 44.0, 88.0, 88.0), 34.0, th.accent);
         self.g.text(a, r(c.x, y + 62.0, c.w, 28.0), 18.0, Wt::Semi, Al::C, th.text);
+        self.say(r(c.x, y + 62.0, c.w, 52.0), &format!("{a}. {b}"));
         self.g.text(b, r(c.x, y + 92.0, c.w, 22.0), 13.5, Wt::Normal, Al::C, th.sub);
         if matches!(self.view, View::Folder(_)) {
             self.button(r(cx - 80.0, y + 130.0, 160.0, 38.0), Some('\u{E898}'), t("Chọn file", "Choose files"), true, false, Act::UploadFiles);
@@ -2117,7 +2546,16 @@ impl Ui {
         let target = self.drag == Drag::Items && hot && it.is_folder() && !sel;
         let cur = self.cur == Some(i) && self.focus == Field::None;
         let (icon, col) = cat_style(it.cat);
-        self.on(q, Act::Item(i));
+        let mut name = it.name.clone();
+        if it.is_folder() {
+            name += &format!(", {}", t("thư mục", "folder"));
+        } else {
+            name += &format!(", {}, {}", human(it.size), date(it.mtime));
+        }
+        if it.starred {
+            name += &format!(", {}", t("có gắn sao", "starred"));
+        }
+        self.ctl(q, Act::Item(i), Role::ListBoxOption, &name, Some(sel));
         let check = match k {
             Kind::Line => {
                 if sel || target {
@@ -2236,6 +2674,7 @@ impl Ui {
         self.g.stroke(q, 14.0, th.line, 1.0);
         self.on(q, Act::Nothing);
         self.g.text(&label, r(q.x + 18.0, q.y, lw, q.h), 13.5, Wt::Semi, Al::L, th.text);
+        self.say(r(q.x + 18.0, q.y, lw, q.h), &label);
         for (i, (g, s, a)) in v.into_iter().enumerate() {
             let c = if matches!(a, Act::Trash | Act::PurgeAsk) { th.danger } else { th.text };
             self.icon_btn(r(q.x + lw + i as f32 * 40.0, q.y + 6.0, 36.0, 36.0), g, s, a, c);
@@ -2270,6 +2709,7 @@ impl Ui {
             t("Đã xong", "All done").into()
         };
         self.g.text(&head, r(q.x + 18.0, q.y, q.w - 140.0, 48.0), 14.0, Wt::Semi, Al::L, if l.flood_secs > 0 { th.star } else { th.text });
+        self.say(r(q.x + 18.0, q.y, q.w - 140.0, 48.0), &head);
         let mut x = q.right() - 42.0;
         self.icon_btn(r(x, q.y + 8.0, 32.0, 32.0), '\u{E70D}', t("Thu gọn", "Collapse"), Act::Panel, th.sub);
         if l.done > 0 {
@@ -2309,6 +2749,7 @@ impl Ui {
                 TState::Failed => x.error.clone(),
             };
             self.g.text(&sub, r(q.x + 58.0, y + 24.0, q.w - 140.0, 16.0), 11.5, Wt::Normal, Al::L, if x.state == TState::Failed { th.danger } else { th.sub });
+            self.say(r(q.x + 58.0, y + 6.0, q.w - 140.0, 34.0), &format!("{}: {sub}", x.name));
             if matches!(x.state, TState::Running | TState::Paused) {
                 let b = r(q.x + 58.0, y + 45.0, q.w - 76.0, 4.0);
                 self.g.round(b, 2.0, th.line);
@@ -2366,7 +2807,7 @@ impl Ui {
             }
             self.g.icon(icon, r(e.x + 6.0, e.y, 24.0, e.h), 14.0, c);
             self.g.text(&label, r(e.x + 38.0, e.y, e.w - 44.0, e.h), 13.5, Wt::Normal, Al::L, c);
-            self.on(e, act);
+            self.ctl(e, act, Role::MenuItem, &label, None);
             y += 34.0;
         }
     }
@@ -2395,7 +2836,7 @@ impl Ui {
                     self.g.round(b, 8.0, C(0xFFFFFF, 0.1));
                 }
                 self.g.text(&l, b, 13.0, Wt::Semi, Al::C, C(0x7DB2FF, 1.0));
-                self.on(b, act);
+                self.ctl(b, act, Role::Button, &l, None);
             }
             y -= 52.0;
         }

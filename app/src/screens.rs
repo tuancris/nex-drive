@@ -2,6 +2,8 @@
 use crate::gfx::*;
 use crate::theme::cat_style;
 use crate::ui::*;
+use crate::{update, win};
+use accesskit::Role;
 use nex_core::lang::t;
 use nex_core::*;
 
@@ -13,7 +15,8 @@ impl Ui {
         let (on, c, th) = (self.focus == f, self.caret(), self.th);
         let e = if f == Field::A { &mut self.fa } else { &mut self.fb };
         e.draw(&mut self.g, &th, q, on, c);
-        self.on(q, Act::Focus(f));
+        let (name, secret) = (e.hint.clone(), e.secret);
+        self.ctl(q, Act::Focus(f), if secret { Role::PasswordInput } else { Role::TextInput }, &name, None);
     }
     fn link(&mut self, q: R, s: &str, act: Act) {
         let w = self.g.width(s, 13.5, Wt::Semi);
@@ -22,7 +25,7 @@ impl Ui {
             self.g.round(q, 7.0, self.th.hover);
         }
         self.g.text(s, q, 13.5, Wt::Semi, Al::C, self.th.accent);
-        self.on(q, act);
+        self.ctl(q, act, Role::Link, s, None);
     }
 
     pub fn welcome(&mut self) {
@@ -76,6 +79,10 @@ impl Ui {
             Screen::Login(s) => (t("Đăng nhập bằng Telegram", "Sign in with Telegram").into(), Some(s.clone())),
             Screen::Main => return,
         };
+        self.say(r(col.x - 40.0, col.y, col.w + 80.0, 34.0), &title);
+        if self.login.is_some() && self.can_return() {
+            self.link(r(self.w - 330.0, self.h - 46.0, 200.0, 30.0), t("Quay lại NexDrive", "Back to NexDrive"), Act::LoginCancel);
+        }
         if matches!(self.screen, Screen::Boot(_)) {
             let y = self.h / 2.0 - 30.0;
             self.logo(r(cx - 28.0, y - 50.0, 56.0, 56.0));
@@ -85,6 +92,7 @@ impl Ui {
         self.g.text(&title, r(col.x - 40.0, col.y, col.w + 80.0, 34.0), 23.0, Wt::Bold, Al::C, th.text);
         let mut y = col.y + 44.0;
         let sub = |ui: &mut Ui, s: &str, y: &mut f32| {
+            ui.say(r(col.x, *y, col.w, 60.0), s);
             *y += ui.g.para(s, r(col.x, *y, col.w, 100.0), 13.5, Wt::Normal, Al::C, th.sub) + 22.0;
         };
         match step {
@@ -178,6 +186,7 @@ impl Ui {
         }
         if !self.login_err.is_empty() {
             let e = self.login_err.clone();
+            self.say(r(col.x - 20.0, y + 4.0, col.w + 40.0, 40.0), &e);
             self.g.para(&e, r(col.x - 20.0, y + 4.0, col.w + 40.0, 60.0), 13.5, Wt::Normal, Al::C, th.danger);
             if self.cfg.api_id != 0 && crate::account::Config::builtin().is_none() && matches!(self.screen, Screen::Login(_)) {
                 self.link(r(col.x, y + 48.0, col.w, 30.0), t("Sửa khoá API", "Edit API key"), Act::EditApi);
@@ -229,6 +238,7 @@ impl Ui {
         self.g.fill(r(0.0, 0.0, self.w, 52.0), C(0x07090D, 0.75));
         self.icon_btn(r(12.0, 9.0, 34.0, 34.0), '\u{E72B}', t("Đóng (Esc)", "Close (Esc)"), Act::ViewerClose, WHITE);
         self.g.text(&it.name, r(58.0, 7.0, self.w - 330.0, 20.0), 14.0, Wt::Semi, Al::L, WHITE);
+        self.say(r(58.0, 7.0, self.w - 330.0, 37.0), &it.name);
         let s = format!("{} · {}", human(it.size), date(it.mtime));
         self.g.text(&s, r(58.0, 27.0, self.w - 330.0, 17.0), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 0.65));
         let star = if it.starred {
@@ -262,6 +272,7 @@ impl Ui {
         self.g.stroke(q, 16.0, th.line, 1.0);
         self.on(q, Act::Nothing);
         self.g.text(title, r(q.x + 24.0, q.y + 16.0, q.w - 80.0, 32.0), 18.0, Wt::Bold, Al::L, th.text);
+        self.say(r(q.x + 24.0, q.y + 16.0, q.w - 80.0, 32.0), title);
         q
     }
     fn buttons(&mut self, q: R, yes: &str, danger: bool) {
@@ -289,6 +300,7 @@ impl Ui {
             }
             Modal::Confirm { title, body, yes, .. } => {
                 let q = self.card(440.0, 196.0, title);
+                self.say(r(q.x + 24.0, q.y + 58.0, q.w - 48.0, 80.0), body);
                 self.g.para(body, r(q.x + 24.0, q.y + 58.0, q.w - 48.0, 80.0), 14.0, Wt::Normal, Al::L, th.sub);
                 self.buttons(q, yes, true);
             }
@@ -303,6 +315,7 @@ impl Ui {
                 } else {
                     t("Kho này đã được mã hoá trên máy khác.", "This vault was encrypted on another device.")
                 };
+                self.say(r(q.x + 24.0, y, q.w - 48.0, 80.0), s);
                 y += self.g.para(s, r(q.x + 24.0, y, q.w - 48.0, 110.0), 13.5, Wt::Normal, Al::L, th.sub) + 14.0;
                 self.input(r(q.x + 24.0, y, q.w - 48.0, 42.0), Field::A);
                 y += 50.0;
@@ -310,6 +323,7 @@ impl Ui {
                     self.input(r(q.x + 24.0, y, q.w - 48.0, 42.0), Field::B);
                     y += 48.0;
                 }
+                self.say(r(q.x + 24.0, y, q.w - 48.0, 22.0), err);
                 self.g.text(err, r(q.x + 24.0, y, q.w - 48.0, 22.0), 13.0, Wt::Normal, Al::L, th.danger);
                 let yes = if self.busy { t("Đang xử lý…", "Working…") } else if *create { t("Bật mã hoá", "Turn on") } else { t("Mở khoá", "Unlock") };
                 self.buttons(q, yes, false);
@@ -330,7 +344,7 @@ impl Ui {
                     let x = e.x + 10.0 + (*depth as f32 * 18.0).min(200.0);
                     self.g.icon('\u{E8D5}', r(x, e.y, 22.0, e.h), 15.0, cat_style(Cat::Folder).1);
                     self.g.text(name, r(x + 32.0, e.y, e.right() - x - 40.0, e.h), 13.5, Wt::Normal, Al::L, th.text);
-                    self.on(e, Act::PickFolder(id.clone()));
+                    self.ctl(e, Act::PickFolder(id.clone()), Role::ListBoxOption, name, Some(id == pick));
                 }
                 self.pop_clip();
                 self.buttons(q, t("Chuyển", "Move"), false);
@@ -352,7 +366,7 @@ impl Ui {
                     self.g.icon('\u{E93C}', r(e.x + 10.0, e.y, 24.0, e.h), 16.0, th.accent);
                     self.g.text(&a.name, r(e.x + 44.0, e.y, e.w - 100.0, e.h), 14.0, Wt::Normal, Al::L, th.text);
                     self.g.text(&a.count.to_string(), r(e.x, e.y, e.w - 12.0, e.h), 12.5, Wt::Normal, Al::R, th.sub);
-                    self.on(e, Act::PickAlbum(a.id.clone()));
+                    self.ctl(e, Act::PickAlbum(a.id.clone()), Role::Button, &a.name, None);
                 }
                 self.pop_clip();
                 let y = q.bottom() - 58.0;
@@ -372,6 +386,7 @@ impl Ui {
                 for (i, (k, v)) in rows.iter().enumerate() {
                     let y = q.y + 60.0 + i as f32 * 32.0;
                     self.g.text(k, r(q.x + 24.0, y, 110.0, 30.0), 13.5, Wt::Normal, Al::L, th.sub);
+                    self.say(r(q.x + 24.0, y, q.w - 48.0, 30.0), &format!("{k}: {v}"));
                     self.g.text(v, r(q.x + 134.0, y, q.w - 158.0, 30.0), 13.5, Wt::Normal, Al::L, th.text);
                 }
                 self.button(r(q.right() - 114.0, q.bottom() - 58.0, 90.0, 38.0), None, t("Đóng", "Close"), true, false, Act::CloseModal);
@@ -387,13 +402,13 @@ impl Ui {
         let q = self.card(600.0, 620.0, t("Cài đặt", "Settings"));
         self.icon_btn(r(q.right() - 50.0, q.y + 16.0, 32.0, 32.0), '\u{E8BB}', t("Đóng", "Close"), Act::CloseModal, th.sub);
         let area = r(q.x, q.y + 60.0, q.w, q.h - 72.0);
-        let content = 560.0 + self.backups.len() as f32 * 44.0;
-        self.modal_scroll = self.modal_scroll.min((content - area.h).max(0.0));
+        self.modal_scroll = self.modal_scroll.min((self.settings_h - area.h).max(0.0));
         self.push_clip(area);
         let x = q.x + 24.0;
         let w = q.w - 48.0;
         let mut y = area.y - self.modal_scroll;
         let head = |ui: &mut Ui, y: &mut f32, s: &str| {
+            ui.say(r(x, *y, w, 24.0), s);
             ui.g.text(s, r(x, *y, w, 24.0), 12.5, Wt::Semi, Al::L, th.sub);
             *y += 30.0;
         };
@@ -404,11 +419,24 @@ impl Ui {
         self.choice(x + 340.0, y, &[("Tiếng Việt", !en, Act::Lang(false)), ("English", en, Act::Lang(true))]);
         y += 58.0;
 
+        head(self, &mut y, t("Chạy ngầm", "Background"));
+        let tray = self.cfg.tray.unwrap_or(true);
+        self.switch(
+            r(x, y, w, 36.0),
+            t("Đóng cửa sổ thì vẫn chạy ở khay hệ thống", "Keep running in the system tray when the window is closed"),
+            tray,
+            Act::Tray(!tray),
+        );
+        y += 38.0;
+        let auto = win::autostart();
+        self.switch(r(x, y, w, 36.0), t("Mở cùng Windows, ẩn dưới khay", "Start with Windows, hidden in the tray"), auto, Act::Autostart(!auto));
+        y += 54.0;
+
         head(self, &mut y, t("Thư mục tự sao lưu", "Automatic backup"));
         self.g.para(
             t(
-                "File mới và file đã sửa được tải lên mỗi 5 phút khi NexDrive đang mở. Xoá file trên máy không xoá bản trên Telegram.",
-                "New and changed files are uploaded every 5 minutes while NexDrive is open. Deleting a file here does not delete the Telegram copy.",
+                "File mới và file đã sửa được tải lên mỗi 5 phút khi NexDrive đang mở hoặc chạy ở khay. Xoá file trên máy không xoá bản trên Telegram.",
+                "New and changed files are uploaded every 5 minutes while NexDrive is open or in the tray. Deleting a file here does not delete the Telegram copy.",
             ),
             r(x, y, w, 40.0),
             13.0,
@@ -451,18 +479,69 @@ impl Ui {
             y += 58.0;
         }
 
-        head(self, &mut y, t("Tài khoản và dữ liệu", "Account and data"));
-        let acc = self.acc.as_ref().map_or(String::new(), |a| {
+        head(self, &mut y, t("Tài khoản", "Accounts"));
+        let cur = self.acc.as_ref().map(|a| a.id);
+        let accs: Vec<_> = self.slots.iter().map(|s| s.acc.clone()).collect();
+        for a in accs {
             let mut s = a.name.clone();
-            if a.phone.len() > 5 {
-                s += &format!(" · +{}•••{}", &a.phone[..2], &a.phone[a.phone.len() - 3..]);
+            let n = a.phone.chars().count();
+            if n > 5 {
+                s += &format!(" · +{}•••{}", a.phone.chars().take(2).collect::<String>(), a.phone.chars().skip(n - 3).collect::<String>());
             }
-            s
-        });
-        self.g.text(&acc, r(x, y, w, 24.0), 13.5, Wt::Normal, Al::L, th.text);
-        y += 34.0;
+            let e = r(x, y, w, 38.0);
+            let on = cur == Some(a.id);
+            self.g.round(e, 9.0, if on { th.sel } else { th.hover });
+            self.g.icon('\u{E77B}', r(e.x + 8.0, e.y, 24.0, e.h), 15.0, if on { th.accent } else { th.sub });
+            self.g.text(&s, r(e.x + 42.0, e.y, e.w - 180.0, e.h), 13.5, Wt::Normal, Al::L, th.text);
+            let tail = if on { t("Đang xem", "On screen") } else { t("Chuyển sang", "Switch to") };
+            self.g.text(tail, r(e.right() - 140.0, e.y, 128.0, e.h), 12.5, Wt::Normal, Al::R, if on { th.sub } else { th.accent });
+            self.ctl(e, Act::Switch(a.id), Role::RadioButton, &s, Some(on));
+            y += 44.0;
+        }
+        if !self.demo {
+            self.button(r(x, y, 170.0, 36.0), Some('\u{E710}'), t("Thêm tài khoản", "Add account"), false, false, Act::AddAccount);
+            y += 44.0;
+        }
         self.button(r(x, y, 230.0, 36.0), Some('\u{E777}'), t("Dựng lại từ Telegram", "Rebuild from Telegram"), false, false, Act::Rebuild);
         self.button(r(x + 240.0, y, 140.0, 36.0), Some('\u{F3B1}'), t("Đăng xuất", "Sign out"), false, false, Act::LogoutAsk);
+        y += 58.0;
+
+        head(self, &mut y, t("Cập nhật", "Updates"));
+        let auto = self.cfg.updates.unwrap_or(true);
+        self.switch(
+            r(x, y, w, 36.0),
+            t("Tự tìm và tải bản mới từ GitHub", "Find and download new versions from GitHub"),
+            auto,
+            Act::AutoUpdate(!auto),
+        );
+        y += 42.0;
+        let mut b = Some((t("Kiểm tra ngay", "Check now").to_string(), Act::UpdateCheck));
+        let state = match &self.update {
+            update::State::Idle => format!("NexDrive {}", env!("CARGO_PKG_VERSION")),
+            update::State::Checking => {
+                b = None;
+                t("Đang kiểm tra…", "Checking…").into()
+            }
+            update::State::Latest => format!("NexDrive {} · {}", env!("CARGO_PKG_VERSION"), t("bản mới nhất", "up to date")),
+            update::State::Loading(v, n, all) => {
+                b = None;
+                format!("{} {v}: {} / {}", t("Đang tải", "Downloading"), human(*n), human(*all))
+            }
+            update::State::Ready(f) => {
+                b = Some((t("Cập nhật và mở lại", "Update and restart").into(), Act::UpdateInstall));
+                format!("{} {}", t("Đã tải xong bản", "Ready to install:"), f.version)
+            }
+            update::State::Page(v) => {
+                b = Some((t("Mở trang tải", "Open download page").into(), Act::UpdatePage));
+                format!("{} {v}", t("Có bản mới", "New version:"))
+            }
+            update::State::Failed(e) => format!("{}: {e}", t("Không kiểm tra được", "Could not check")),
+        };
+        self.say(r(x, y, w - 200.0, 36.0), &state);
+        self.g.text(&state, r(x, y, w - 200.0, 36.0), 13.5, Wt::Normal, Al::L, th.text);
+        if let Some((s, a)) = b {
+            self.button(r(x + w - 190.0, y, 190.0, 36.0), None, &s, matches!(a, Act::UpdateInstall), false, a);
+        }
         y += 54.0;
         self.g.para(
             &format!(
@@ -479,7 +558,20 @@ impl Ui {
             Al::L,
             th.sub,
         );
+        self.settings_h = y + 50.0 - (area.y - self.modal_scroll);
         self.pop_clip();
+    }
+
+    fn switch(&mut self, q: R, s: &str, on: bool, act: Act) {
+        let th = self.th;
+        if self.hot(q) {
+            self.g.round(r(q.x - 8.0, q.y, q.w + 16.0, q.h), 8.0, th.hover);
+        }
+        self.g.text(s, r(q.x, q.y, q.w - 60.0, q.h), 13.5, Wt::Normal, Al::L, th.text);
+        let b = r(q.right() - 40.0, q.y + (q.h - 20.0) / 2.0, 40.0, 20.0);
+        self.g.round(b, 10.0, if on { th.accent } else { th.line });
+        self.g.circle(if on { b.right() - 10.0 } else { b.x + 10.0 }, b.y + 10.0, 7.0, WHITE);
+        self.ctl(q, act, Role::Switch, s, Some(on));
     }
 
     fn choice(&mut self, x: f32, y: f32, opts: &[(&str, bool, Act)]) {
@@ -495,7 +587,7 @@ impl Ui {
                 self.g.stroke(q, 7.0, th.line, 1.0);
             }
             self.g.text(s, q, 13.0, if *on { Wt::Semi } else { Wt::Normal }, Al::C, if *on { th.text } else { th.sub });
-            self.on(q, a.clone());
+            self.ctl(q, a.clone(), Role::RadioButton, s, Some(*on));
             x += w;
         }
     }
