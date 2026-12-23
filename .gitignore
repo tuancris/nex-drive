@@ -4,3 +4,4 @@ target/
 *.session
 config.json
 /dist/
+/accounts/

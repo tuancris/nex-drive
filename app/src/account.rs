@@ -203,6 +203,7 @@ fn hooks(post: Post) -> Hooks {
         thumb: Box::new(media::thumbnail),
         protect: media::protect,
         unprotect: media::unprotect,
+        os: Default::default(),
     }
 }
 
@@ -273,7 +274,7 @@ async fn login(h: &Handle, post: &Post, creds: &(i32, String), known: &[i64], in
         Some(a) => a,
         None => {
             let p = post.clone();
-            run_login(&tg, &mut updates, input, move |o| p.send(Msg::Login(o))).await?
+            run_login(&tg, &mut updates, input, true, move |o| p.send(Msg::Login(o))).await?
         }
     };
     if known.contains(&acc.id) {

@@ -305,6 +305,15 @@ pub fn safe_name(name: &str) -> String {
     let mut s: String =
         name.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).take(200).collect();
     s = s.trim().trim_end_matches(['.', ' ']).to_string();
+    // Linux and Android limit names to 255 bytes, and a partial download adds a suffix.
+    if cfg!(unix) && s.len() > 240 {
+        let e = s.rfind('.').filter(|i| s.len() - i <= 16).map_or(String::new(), |i| s[i..].to_string());
+        let mut n = 240 - e.len();
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        s = s[..n].to_string() + &e;
+    }
     let stem = s.split('.').next().unwrap_or("").trim().to_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.chars().count() == 4

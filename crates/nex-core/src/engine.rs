@@ -15,8 +15,6 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::AbortHandle;
 
-/// Maximum size of the preview file cache.
-const CACHE_LIMIT: u64 = 2 << 30;
 const POLL: Duration = Duration::from_secs(20);
 const BACKUP_EVERY: Duration = Duration::from_secs(300);
 
@@ -28,6 +26,8 @@ pub enum Cmd {
     /// Permanently deletes everything in the trash.
     EmptyTrash,
     Upload { paths: Vec<PathBuf>, parent: Id },
+    /// Uploads documents that are not plain files, such as `content://` addresses on Android.
+    UploadDocs { docs: Vec<DocIn>, parent: Id },
     Download { ids: Vec<Id>, dir: PathBuf },
     /// Downloads to the cache, then reports [`Event::Ready`].
     Fetch { id: Id, purpose: Purpose },
@@ -38,6 +38,8 @@ pub enum Cmd {
     Cancel(i64),
     ClearDone,
     BackupAdd(PathBuf),
+    /// The same, under a name of its own, so that the cameras of two phones do not share a folder.
+    BackupAs { path: PathBuf, name: String },
     BackupDel(i64),
     BackupNow,
     Sync,
@@ -46,6 +48,15 @@ pub enum Cmd {
     Rebuild,
     SetKey(String),
     Logout,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocIn {
+    pub path: String,
+    pub name: String,
+    /// Folders to create below the destination.
+    pub dirs: Vec<String>,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +78,8 @@ pub enum Event {
     Ready { id: Id, purpose: Purpose, path: std::result::Result<PathBuf, String> },
     Progress { id: Id, done: u64, total: u64 },
     StreamUrl(String),
+    /// A queued download is complete.
+    Saved(PathBuf),
     Sync { busy: bool, error: Option<String> },
     /// The channel is encrypted and this PC has no key. `true` if a wrong one was just entered.
     NeedKey(bool),
@@ -84,6 +97,31 @@ pub struct Hooks {
     /// Wraps/unwraps a key with the operating system's facility (DPAPI on Windows).
     pub protect: fn(&[u8]) -> Option<Vec<u8>>,
     pub unprotect: fn(&[u8]) -> Option<Vec<u8>>,
+    pub os: Os,
+}
+/// What differs between a PC and a phone.
+pub struct Os {
+    /// Opens a file that is about to be uploaded.
+    pub open: fn(&Path) -> std::io::Result<std::fs::File>,
+    /// Its size and modification time in seconds.
+    pub stat: fn(&Path) -> std::io::Result<(u64, i64)>,
+    /// Copies made only to be uploaded; each one is deleted when its upload ends.
+    pub inbox: Option<PathBuf>,
+    /// Maximum size of the preview file cache.
+    pub cache_limit: u64,
+    /// May watched folders be scanned now?
+    pub may_backup: fn() -> bool,
+}
+impl Default for Os {
+    fn default() -> Self {
+        Os {
+            open: |p| std::fs::File::open(p),
+            stat: |p| std::fs::metadata(p).map(|m| (m.len(), mtime(&m))),
+            inbox: None,
+            cache_limit: 2 << 30,
+            may_backup: || true,
+        }
+    }
 }
 
 pub struct Inner {
@@ -338,7 +376,7 @@ impl Inner {
         v.sort();
         let mut total: u64 = v.iter().map(|x| x.1).sum();
         for (_, size, p) in v {
-            if total <= CACHE_LIMIT {
+            if total <= self.hooks.os.cache_limit {
                 break;
             }
             if std::fs::remove_dir_all(p).is_ok() {
@@ -392,10 +430,44 @@ impl Inner {
         Ok(())
     }
 
+    fn enqueue_docs(&self, docs: Vec<DocIn>, parent: Id) -> Result<()> {
+        let (mut ops, mut files, mut made) = (vec![], vec![], HashMap::new());
+        for d in docs {
+            let par = d.dirs.iter().fold(parent.clone(), |p, n| self.ensure_dir(&p, n, &mut ops, &mut made));
+            files.push((d, par));
+        }
+        if !ops.is_empty() {
+            self.commit(ops)?;
+        }
+        for (d, par) in files {
+            self.store.add_transfer(true, "", &d.path, &par, &d.name, d.size, false)?;
+        }
+        self.kick();
+        Ok(())
+    }
+
+    /// Deletes a copy that was only made to be uploaded.
+    pub(crate) fn drop_copy(&self, path: &str) {
+        let p = Path::new(path);
+        if let Some(d) = &self.hooks.os.inbox
+            && p.starts_with(d)
+            && !p.components().any(|c| c == std::path::Component::ParentDir)
+        {
+            let _ = std::fs::remove_file(p);
+            if let Some(d) = p.parent() {
+                let _ = std::fs::remove_dir(d); // only when empty
+            }
+        }
+    }
+
     fn walk(&self, p: &Path, parent: &str, ops: &mut Vec<Op>, files: &mut Vec<(PathBuf, Id, u64)>, made: &mut HashMap<(Id, String), Id>) {
         let Ok(m) = std::fs::symlink_metadata(p) else { return };
         if m.is_symlink() {
             return; // junctions/symlinks can create loops
+        }
+        // Thumbnail caches, and photos that are still being written or already in the trash.
+        if cfg!(target_os = "android") && p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b".")) {
+            return;
         }
         if m.is_file() {
             files.push((p.to_path_buf(), parent.into(), m.len()));
@@ -453,7 +525,21 @@ impl Inner {
         self.work.notify_one();
     }
 
+    fn backup_add(&self, p: &Path, name: &str) -> Result<()> {
+        let mut ops = vec![];
+        let top = self.ensure_dir("", t("Sao lưu", "Backups"), &mut ops, &mut HashMap::new());
+        let id = self.ensure_dir(&top, name, &mut ops, &mut HashMap::new());
+        if !ops.is_empty() {
+            self.commit(ops)?;
+        }
+        self.store.add_backup(&p.to_string_lossy(), &id)?;
+        self.scan_backups()
+    }
+
     fn scan_backups(&self) -> Result<()> {
+        if !(self.hooks.os.may_backup)() {
+            return self.side();
+        }
         for b in self.store.backups()? {
             let root = PathBuf::from(&b.path);
             if !root.is_dir() || !self.store.folder_ok(&b.folder)? {
@@ -510,6 +596,7 @@ impl Inner {
                 }
             }
             Cmd::Upload { paths, parent } => self.enqueue_upload(paths, parent)?,
+            Cmd::UploadDocs { docs, parent } => self.enqueue_docs(docs, parent)?,
             Cmd::Download { ids, dir } => self.enqueue_download(ids, dir)?,
             Cmd::Pause(id) => {
                 self.store.set_tstate(id, &[Queued, Running], Paused, "")?;
@@ -522,8 +609,10 @@ impl Inner {
             }
             Cmd::Cancel(id) => {
                 self.stop_task(Some(id));
-                if let Some((false, path)) = self.store.drop_transfer(id)? {
-                    let _ = std::fs::remove_file(crate::transfer::part_path(Path::new(&path)));
+                match self.store.drop_transfer(id)? {
+                    Some((false, path)) => drop(std::fs::remove_file(crate::transfer::part_path(Path::new(&path)))),
+                    Some((true, path)) => self.drop_copy(&path),
+                    None => {}
                 }
                 self.sync_now.notify_one();
                 self.kick();
@@ -534,15 +623,9 @@ impl Inner {
             }
             Cmd::BackupAdd(p) => {
                 let name = p.file_name().map_or_else(|| "Drive".into(), |n| n.to_string_lossy().into_owned());
-                let mut ops = vec![];
-                let top = self.ensure_dir("", t("Sao lưu", "Backups"), &mut ops, &mut HashMap::new());
-                let id = self.ensure_dir(&top, &name, &mut ops, &mut HashMap::new());
-                if !ops.is_empty() {
-                    self.commit(ops)?;
-                }
-                self.store.add_backup(&p.to_string_lossy(), &id)?;
-                self.scan_backups()?;
+                self.backup_add(&p, &name)?;
             }
+            Cmd::BackupAs { path, name } => self.backup_add(&path, &name)?,
             Cmd::BackupDel(id) => {
                 self.store.del_backup(id)?;
                 self.side()?;

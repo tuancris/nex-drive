@@ -1,8 +1,6 @@
 //! Readers for Word, Excel and PowerPoint files. They cover what matters for a quick look (text, styles, tables, pictures,
 //! cell formats, slide layouts), not every feature, and need no Office installation.
-use crate::doc::*;
-use crate::gfx::{Al, Pixels, R, r};
-use crate::media;
+use crate::*;
 use anyhow::{Context, Result, bail};
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
@@ -22,10 +20,11 @@ struct Pkg {
     zip: zip::ZipArchive<BufReader<File>>,
     images: Vec<Option<Pixels>>,
     seen: HashMap<String, usize>,
+    decode: Decode,
 }
 impl Pkg {
-    fn open(p: &Path) -> Result<Pkg> {
-        Ok(Pkg { zip: zip::ZipArchive::new(BufReader::new(File::open(p)?))?, images: vec![], seen: HashMap::new() })
+    fn open(p: &Path, decode: Decode) -> Result<Pkg> {
+        Ok(Pkg { zip: zip::ZipArchive::new(BufReader::new(File::open(p)?))?, images: vec![], seen: HashMap::new(), decode })
     }
     fn bytes(&mut self, name: &str) -> Result<Vec<u8>> {
         let mut b = vec![];
@@ -67,7 +66,7 @@ impl Pkg {
             return *i;
         }
         // Keep memory in check for files full of photos.
-        let px = if self.images.len() < 400 { self.bytes(name).ok().and_then(|b| media::decode_bytes(&b, 1600)) } else { None };
+        let px = if self.images.len() < 400 { self.bytes(name).ok().and_then(|b| (self.decode)(&b)) } else { None };
         self.images.push(px);
         self.seen.insert(name.into(), self.images.len() - 1);
         self.images.len() - 1
@@ -260,8 +259,8 @@ fn borders(n: Option<N>) -> Option<bool> {
     n.map(|n| n.children().any(|b| b.is_element() && !matches!(at(b, "val"), None | Some("nil" | "none"))))
 }
 
-pub fn docx(p: &Path) -> Result<Doc> {
-    let mut pkg = Pkg::open(p)?;
+pub fn docx(p: &Path, decode: Decode) -> Result<Doc> {
+    let mut pkg = Pkg::open(p, decode)?;
     let main = pkg.rels("").remove("*officeDocument").unwrap_or("word/document.xml".into());
     let rels = pkg.rels(&main);
     let pal = Palette::read(&mut pkg, rels.get("*theme"));
@@ -629,7 +628,7 @@ fn cell_ref(s: &str) -> Option<(u32, u32)> {
 }
 
 pub fn xlsx(p: &Path) -> Result<Doc> {
-    let mut k = Pkg::open(p)?;
+    let mut k = Pkg::open(p, |_| None)?;
     let main = k.rels("").remove("*officeDocument").unwrap_or("xl/workbook.xml".into());
     let rels = k.rels(&main);
     let pal = Palette::read(&mut k, rels.get("*theme"));
@@ -1212,8 +1211,8 @@ fn xfrm(n: N, g: Group) -> Option<R> {
     Some(q)
 }
 
-pub fn pptx(p: &Path) -> Result<Doc> {
-    let mut k = Pkg::open(p)?;
+pub fn pptx(p: &Path, decode: Decode) -> Result<Doc> {
+    let mut k = Pkg::open(p, decode)?;
     let main = k.rels("").remove("*officeDocument").unwrap_or("ppt/presentation.xml".into());
     let rels = k.rels(&main);
     let s = k.xml(&main)?;

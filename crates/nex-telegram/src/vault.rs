@@ -54,6 +54,11 @@ impl Vault {
         Vault { tg, id, hash, max_parts, locs: Default::default() }
     }
 
+    /// See [`Tg::reconnect`].
+    pub fn reconnect(&self) {
+        self.tg.reconnect();
+    }
+
     pub fn hint(&self) -> (i64, i64) {
         (self.id, self.hash)
     }

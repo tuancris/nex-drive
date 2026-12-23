@@ -651,7 +651,7 @@ impl Ui {
                     self.screen = Screen::Login(Step::Qr(Some(u)));
                 }
             }
-            LoginOut::NeedCode => {
+            LoginOut::NeedCode { .. } => {
                 self.login_err.clear();
                 self.fa = Edit::new(t("Mã đăng nhập", "Login code"));
                 self.focus = Field::A;
@@ -850,7 +850,7 @@ impl Ui {
                 self.busy = false;
                 self.toast(ok, &text, None)
             }
-            Event::Thumb { .. } | Event::LoggedOut => {}
+            Event::Thumb { .. } | Event::Saved(_) | Event::LoggedOut => {}
         }
     }
 

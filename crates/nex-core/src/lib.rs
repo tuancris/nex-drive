@@ -12,7 +12,8 @@ pub mod store;
 pub mod stream;
 mod sync;
 mod transfer;
+pub mod update;
 
-pub use engine::{Cmd, Engine, Event, Hooks, Purpose};
+pub use engine::{Cmd, DocIn, Engine, Event, Hooks, Os, Purpose};
 pub use model::*;
 pub use remote::{Remote, RemoteErr};

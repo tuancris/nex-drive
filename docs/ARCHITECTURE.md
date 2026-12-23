@@ -5,7 +5,7 @@ Status: implemented as described here, 2026-12-22. Sign-in works with a real Tel
 ## 1. Sign-in
 
 - The app ships with NexDrive's own `api_id`/`api_hash`. Users never have to visit my.telegram.org.
-- QR code by default, with phone number + code as the fallback. Both support the two-step verification password.
+- Windows: QR code by default, with phone number + code as the fallback. Android: the other way around, because Telegram usually runs on the same phone and cannot scan its own screen. Both support the two-step verification password.
 - There is no NexDrive account and no NexDrive server. Signing in to Telegram is all it takes.
 - `api_id`/`api_hash` are read from environment variables at build time (`tools/release.ps1`) and are never committed. They can still be extracted from the exe, so they are not treated as an absolute secret.
 - The session is a custom implementation of the grammers `Session` trait, encrypted with DPAPI for the Windows user. The bundled `SqliteSession` is not used.
@@ -69,13 +69,16 @@ nex-drive/
 ├── app/                 # exe: window, rendering, theme, screens, WIC, DPAPI
 ├── crates/
 │   ├── nex-core/        # model, store, sync, transfer, crypto, stream, simulated channel
-│   └── nex-telegram/    # grammers, sign-in, session, storage channel
+│   ├── nex-telegram/    # grammers, sign-in, session, storage channel
+│   ├── nex-docs/        # Office, CSV and text readers; HTML output for the Android previews
+│   └── nex-android/     # accounts, sign-in and settings for Android; JSON over JNI
+├── android/             # Android app: Kotlin, Jetpack Compose
 ├── installer/           # Windows installer (NSIS)
-├── tools/               # release script
+├── tools/               # release scripts
 ├── assets/  docs/
 ```
 
-Two crates plus the app. `nex-core` does not depend on grammers or Win32: it defines the `Remote` and `Hooks` traits, and tests and `--demo` mode use `LocalRemote`.
+`nex-core` does not depend on grammers or Win32: it defines the `Remote` and `Hooks` traits, and tests and `--demo` mode use `LocalRemote`.
 
 ## 6. Libraries
 
@@ -102,6 +105,16 @@ Two crates plus the app. `nex-core` does not depend on grammers or Win32: it def
 - **Dragging out:** virtual files (`CFSTR_FILECONTENTS`) read straight from Telegram as streams. The data object lives in the multithreaded apartment, so reads do not block the window.
 - **Screen readers:** each frame records its controls; AccessKit exposes them through UI Automation, only while something is listening.
 - **Updates:** `update.json` in the latest release names the version and the SHA-256 of the installer and is signed with Ed25519. The public key is `assets/update.pub`.
+
+## The Android app around the core
+
+- **Bridge:** four native functions. The UI sends commands as JSON and gets events as JSON; Rust calls back for the keystore, thumbnails and `content://` files.
+- **Sign-in:** phone number first. After the code is sent, a button opens the Telegram chat that receives it. Back in NexDrive, text copied after that moment is searched for a code. The QR code is for Telegram on another device.
+- **Secrets:** the session and the vault key are encrypted with an AES key from the Android Keystore. Phone backups exclude all app data.
+- **Uploads:** picked files are read in place through persisted `content://` permissions. Files shared from other apps are copied to an inbox first, because that permission ends with the app.
+- **In the background:** a foreground service while files move. Photo backup uses two `JobScheduler` jobs that take turns waiting for new photos (scheduling a job again under its own number would stop it while it runs), plus an hourly one.
+- **Previews:** `PdfRenderer` for PDF. Other documents become HTML without scripts, shown in a web view that cannot reach the network or the phone's files.
+- **Updates:** `update-android.json`, signed with the same Ed25519 key. Android also refuses an APK signed with a different certificate.
 
 ## Not done yet
 

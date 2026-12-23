@@ -1,5 +1,5 @@
-# Pushing a v* tag publishes the installer and the portable exe on the Releases page.
-# The files are built on the release machine with tools/release.ps1 (the API key is not in the repo),
+# Pushing a v* tag publishes the installer, the portable exe and the Android app on the Releases page.
+# The files are built on the release machine with tools/release.ps1 and tools/release-android.ps1 (the API key is not in the repo),
 # then pushed to a temporary `download` branch, which this workflow deletes once the release is out.
 name: Release
 on:
@@ -15,7 +15,7 @@ jobs:
         with:
           ref: download
       - run: sha256sum -c SHA256SUMS.txt
-      - run: gh release create "$TAG" NexDrive-Setup.exe NexDrive.exe update.json SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "NexDrive $TAG" --notes-file "notes/$TAG.md"
+      - run: gh release create "$TAG" NexDrive-Setup.exe NexDrive.exe NexDrive.apk update.json update-android.json SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "NexDrive $TAG" --notes-file "notes/$TAG.md"
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}

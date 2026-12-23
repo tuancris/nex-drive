@@ -27,7 +27,8 @@ pub enum LoginIn {
 #[derive(Debug, Clone)]
 pub enum LoginOut {
     Qr(String),
-    NeedCode,
+    /// `app`: the code went to the user's Telegram app rather than by SMS or call.
+    NeedCode { app: bool },
     NeedPassword(String),
     Error(String),
 }
@@ -35,7 +36,7 @@ pub enum LoginOut {
 enum Step {
     Idle,
     Qr(Instant),
-    Code { phone: String, hash: String },
+    Code { phone: String, hash: String, app: bool },
     Password(PasswordToken),
 }
 
@@ -141,7 +142,11 @@ impl Tg {
             .await
             .map_err(|e| anyhow!(say(&e)))?;
         match r {
-            enums::auth::SentCode::Code(c) => Ok(Step::Code { phone: phone.into(), hash: c.phone_code_hash }),
+            enums::auth::SentCode::Code(c) => Ok(Step::Code {
+                phone: phone.into(),
+                hash: c.phone_code_hash,
+                app: matches!(c.r#type, enums::auth::SentCodeType::App(_)),
+            }),
             _ => bail!("{}", t("Telegram không cho đăng nhập bằng mã, hãy quét QR", "Telegram refused code login, use the QR code")),
         }
     }
@@ -158,15 +163,16 @@ fn is_login_token(u: &UpdatesLike) -> bool {
     }
 }
 
-/// Runs until sign-in completes. Starts with a QR code; the user can switch to a phone number at any time.
+/// Runs until sign-in completes. Starts with a QR code or by waiting for a phone number; the user can switch at any time.
 pub async fn run_login(
     tg: &Tg,
     updates: &mut Receiver<UpdatesLike>,
     input: &mut UnboundedReceiver<LoginIn>,
+    qr: bool,
     out: impl Fn(LoginOut),
 ) -> Result<Account> {
     let fail = |e: InvocationError| out(LoginOut::Error(say(&e)));
-    let mut step = Step::Qr(Instant::now());
+    let mut step = if qr { Step::Qr(Instant::now()) } else { Step::Idle };
     loop {
         let refresh = async {
             match &step {
@@ -194,13 +200,16 @@ pub async fn run_login(
                     step = Step::Idle;
                     let p: String = p.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
                     match tg.send_code(&p).await {
-                        Ok(s) => { step = s; out(LoginOut::NeedCode) }
+                        Ok(s) => {
+                            out(LoginOut::NeedCode { app: matches!(s, Step::Code { app: true, .. }) });
+                            step = s;
+                        }
                         Err(e) => out(LoginOut::Error(e.to_string())),
                     }
                     false
                 }
                 LoginIn::Code(c) => {
-                    let Step::Code { phone, hash } = &step else { continue };
+                    let Step::Code { phone, hash, .. } = &step else { continue };
                     let r = tg.call(&f::auth::SignIn {
                         phone_number: phone.clone(),
                         phone_code_hash: hash.clone(),

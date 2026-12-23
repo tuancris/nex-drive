@@ -10,7 +10,6 @@ mod edit;
 mod gfx;
 mod icons;
 mod media;
-mod office;
 mod screens;
 mod theme;
 mod ui;

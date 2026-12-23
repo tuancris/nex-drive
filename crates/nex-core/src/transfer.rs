@@ -1,5 +1,5 @@
 //! Upload/download queue: parallel within each file, resumable, integrity-checked.
-use crate::engine::{Inner, Kind, Live, free_path, mtime};
+use crate::engine::{Event, Inner, Kind, Live, free_path};
 use crate::lang::t;
 use crate::mail::Waiting;
 use crate::model::*;
@@ -58,10 +58,10 @@ fn write_at(f: &File, mut data: &[u8], mut off: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn hash_file(p: PathBuf) -> Result<String> {
+async fn hash_file(p: PathBuf, open: fn(&Path) -> std::io::Result<File>) -> Result<String> {
     tokio::task::spawn_blocking(move || {
         let mut h = blake3::Hasher::new();
-        h.update_reader(File::open(p)?)?;
+        h.update_reader(open(&p)?)?;
         Ok(h.finalize().to_hex().to_string())
     })
     .await?
@@ -83,6 +83,7 @@ impl Inner {
                 }
                 let Ok(Some(row)) = self.store.next_transfer() else { break };
                 let id = row.id;
+                let src = row.path.clone();
                 let me = self.clone();
                 self.live.lock().insert(id, Live::default());
                 let h = set.spawn(async move {
@@ -94,6 +95,7 @@ impl Inner {
                     };
                     let _ = me.store.set_tstate(Some(id), &[TState::Running], st, &err);
                     if up && st == TState::Done {
+                        me.drop_copy(&src);
                         me.changed();
                     }
                 });
@@ -113,6 +115,11 @@ impl Inner {
         }
     }
 
+    async fn stat(&self, p: &Path) -> Result<(u64, i64)> {
+        let (f, p) = (self.hooks.os.stat, p.to_path_buf());
+        Ok(tokio::task::spawn_blocking(move || f(&p)).await??)
+    }
+
     fn progress(&self, id: i64, done: u64) {
         if let Some(l) = self.live.lock().get_mut(&id) {
             l.done = done;
@@ -121,8 +128,7 @@ impl Inner {
 
     async fn upload(self: &Arc<Self>, mut row: TRow) -> Result<()> {
         let path = PathBuf::from(&row.path);
-        let md = tokio::fs::metadata(&path).await.map_err(|e| anyhow!("{}: {e}", t("Không đọc được file", "Cannot read file")))?;
-        let (size, mt) = (md.len(), mtime(&md));
+        let (size, mt) = self.stat(&path).await.map_err(|e| anyhow!("{}: {e}", t("Không đọc được file", "Cannot read file")))?;
         if size == 0 {
             bail!("{}", t("File rỗng, Telegram không nhận", "Empty file: Telegram does not accept it"));
         }
@@ -130,7 +136,7 @@ impl Inner {
         // New content needs a new ID, because the encryption key is derived from the ID.
         if row.node.is_empty() || row.size != size || row.mtime != mt || row.hash.is_empty() || row.enc != encrypt {
             self.store.clear_tparts(row.id)?;
-            row.hash = hash_file(path.clone()).await?;
+            row.hash = hash_file(path.clone(), self.hooks.os.open).await?;
             row.node = new_id();
             row.size = size;
             row.mtime = mt;
@@ -153,7 +159,8 @@ impl Inner {
         }
 
         let cipher = self.cipher(&row.node, row.enc)?.map(Arc::new);
-        let file = Arc::new(File::open(&path)?);
+        let (open, p2) = (self.hooks.os.open, path.clone());
+        let file = Arc::new(tokio::task::spawn_blocking(move || open(&p2)).await??);
         let chunk = plain_chunk(row.enc);
         let total = size.div_ceil(chunk);
         let per_vol = self.remote.max_parts() as u64;
@@ -213,8 +220,7 @@ impl Inner {
                     self.progress(row.id, done_bytes + vol_done);
                     self.store.set_tdone(row.id, done_bytes + vol_done)?;
                 }
-                let md = tokio::fs::metadata(&path).await?;
-                if md.len() != size || mtime(&md) != mt {
+                if self.stat(&path).await? != (size, mt) {
                     return Err(changed_err());
                 }
                 let meta = FileMeta { i: v, ..self.meta_of(&row, now_ts, vols) };
@@ -312,6 +318,7 @@ impl Inner {
             dest = free_path(&dest, &HashSet::new());
         }
         tokio::fs::rename(&tmp, &dest).await?;
+        self.emit(Event::Saved(dest));
         Ok(())
     }
 
@@ -368,7 +375,7 @@ impl Inner {
             progress(done);
         }
         drop(file);
-        if !info.hash.is_empty() && hash_file(tmp.into()).await? != info.hash {
+        if !info.hash.is_empty() && hash_file(tmp.into(), |p| File::open(p)).await? != info.hash {
             save(&vec![0; n.div_ceil(8)], 0)?;
             let _ = std::fs::remove_file(tmp);
             bail!("{}", t("Sai mã kiểm tra, hãy tải lại", "Checksum mismatch, download again"));

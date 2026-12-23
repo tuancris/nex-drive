@@ -23,6 +23,7 @@ fn dev(dir: &Path, r: &Arc<LocalRemote>) -> Dev {
         thumb: Box::new(|_| None),
         protect: |b| Some(b.to_vec()),
         unprotect: |b| Some(b.to_vec()),
+        os: Os { inbox: Some(dir.join("inbox")), ..Default::default() },
     };
     let e = Engine::start(&tokio::runtime::Handle::current(), dir, r.clone(), hooks).unwrap();
     Dev { e, ev }

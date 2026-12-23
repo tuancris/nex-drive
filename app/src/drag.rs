@@ -330,6 +330,7 @@ mod tests {
             thumb: Box::new(|_| None),
             protect: |b| Some(b.to_vec()),
             unprotect: |b| Some(b.to_vec()),
+            os: Default::default(),
         };
         let e = Arc::new(Engine::start(rt.handle(), &tmp.join("acc"), remote, hooks).unwrap());
         e.send(Cmd::Upload { paths: vec![src], parent: String::new() });

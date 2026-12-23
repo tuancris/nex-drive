@@ -1,79 +1,113 @@
 <p align="center"><img src="assets/nexdrive.png" alt="NexDrive logo" width="112"></p>
 <h1 align="center">NexDrive</h1>
-<p align="center"><strong>Turn your Telegram account into a drive for photos, videos and documents.</strong><br>Install it, scan a QR code, start using it.</p>
+<p align="center"><strong>Your Telegram account is already a cloud drive. NexDrive makes it feel like one.</strong><br>Real folders, instant search, a photo timeline and document preview, in a native app that weighs a few megabytes.</p>
 
 <p align="center">
   <a href="https://github.com/tuancris/nex-drive/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/tuancris/nex-drive?label=release&color=1f6feb"></a>
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-1f6feb">
-  <img alt="Written in Rust" src="https://img.shields.io/badge/Rust-Win32%20%2B%20Direct2D-b7410e">
+  <img alt="Android 9 or later" src="https://img.shields.io/badge/Android-9%2B-3ddc84">
+  <img alt="Written in Rust" src="https://img.shields.io/badge/core-Rust-b7410e">
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-2ea043"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe"><strong>⬇ Download NexDrive for Windows</strong></a>
-  · <a href="#get-started-in-a-minute">Get started</a>
-  · <a href="#faq">FAQ</a>
+  <a href="https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe"><strong>⬇ Windows</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.apk"><strong>⬇ Android</strong></a>
+  &nbsp;·&nbsp; <a href="#get-started-in-a-minute">Get started</a>
+  &nbsp;·&nbsp; <a href="#faq">FAQ</a>
 </p>
 
 ![Photos in NexDrive, grouped by month](docs/screenshots/photos.png)
 
+**No Electron. No embedded browser running the interface. No NexDrive server. No new account.** One Rust core does the work on both platforms. On Windows the interface is drawn directly with Win32 and Direct2D; on Android it is native Jetpack Compose.
+
+| | |
+|---|---|
+| **9.1 MB** | the whole Windows app, in a single file |
+| **3.2 MB** | the Windows installer |
+| **10.9 MB** | the Android app |
+| **0** | servers between you and Telegram |
+
 ## Get started in a minute
+
+### Windows
 
 1. [Download `NexDrive-Setup.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive-Setup.exe), choose your language and click **Next** until it finishes. No administrator rights needed.
 2. On your phone, open **Telegram › Settings › Devices › Link Desktop Device** and scan the QR code. That's it.
 
-There is no new account to create and **no `api_id` or `api_hash` to enter**. If you can't scan the code, sign in with your phone number instead. Accounts with two-step verification are also asked for their Telegram password.
+### Android
 
-NexDrive opens in the language you chose in the installer. You can switch between English and Vietnamese on the sign-in screen or in Settings.
+1. [Download `NexDrive.apk`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.apk) on your phone and open it. Android asks once for permission to install apps from your browser.
+2. Enter your phone number. Telegram sends a login code to the Telegram app **on the same phone**: tap **Open Telegram to get the code**, copy the message and come back. NexDrive fills in the code by itself.
+
+Is Telegram on another device? Choose the QR code on the sign-in screen and scan it from there. The app needs Android 9 or later and a 64-bit ARM phone, which covers nearly every phone sold in recent years.
+
+Both apps open the same library. Upload on one and it shows up on the other.
+
+### Good to know
+
+There is no new account to create and **no `api_id` or `api_hash` to enter**. On Windows you can also sign in with your phone number instead of the QR code. Accounts with two-step verification are also asked for their Telegram password.
+
+On Windows, NexDrive opens in the language you chose in the installer; on Android it follows the phone. You can switch between English and Vietnamese on the sign-in screen or in Settings.
 
 Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.exe) and run it. It is a single file, and it follows your Windows display language.
 
 > [!NOTE]
-> The files are not signed with a code signing certificate yet, so Windows SmartScreen may warn you. If you downloaded them from this page, choose **More info › Run anyway**. SHA-256 checksums are in `SHA256SUMS.txt` on the [Releases](https://github.com/tuancris/nex-drive/releases/latest) page.
+> The Windows files are not signed with a code signing certificate yet, so SmartScreen may warn you. If you downloaded them from this page, choose **More info › Run anyway**. SHA-256 checksums are in `SHA256SUMS.txt` on the [Releases](https://github.com/tuancris/nex-drive/releases/latest) page.
 
 ## Why NexDrive
 
-- **Light.** One executable of a few MB, drawn directly with Win32 and Direct2D, with no embedded browser. It uses about 61 MB of RAM with a 25-file sample library open.
-- **Private.** The app talks straight to Telegram. There is no NexDrive server and no NexDrive account.
-- **Your folders survive a new PC.** The folder tree is stored on Telegram too. Sign in on another machine and your library is rebuilt.
+- **Fast.** Native code from the network to the pixels. Several parts of a file move at once, and uploads keep flowing in the background while Telegram makes other files wait.
+- **Light.** A few megabytes to download. On Windows it uses about 61 MB of RAM with a 25-file sample library open.
+- **Private.** The apps talk straight to Telegram. There is no NexDrive server and no NexDrive account.
+- **Your folders follow you.** The folder tree is stored on Telegram too. Sign in on another PC or phone and your library is rebuilt.
+- **Never compressed.** Photos, videos and documents are stored as the original files.
 
 ## Features
 
 | | |
 |---|---|
-| 🗂 **Real folders** | Nested folders, rename, stars, trash with undo; drag files in from Explorer and back out |
-| 🖼 **Photos and videos** | Monthly timeline, in-app viewer with zoom; videos stream in your browser without a full download |
+| 🗂 **Real folders** | Nested folders, rename, stars, trash with undo; drag files in from Explorer and back out, or share them to NexDrive from any Android app |
+| 🖼 **Photos and videos** | Monthly timeline, in-app viewer with zoom; videos stream without a full download (in the app on Android, in your browser on Windows) |
 | 📚 **Collections** | Group files from different folders without duplicating data |
 | ⚡ **Parallel transfers** | Several parts of a file move at once; pause and resume, even after restarting the app |
 | 📦 **Large files** | Split automatically above Telegram's limit, then rejoined and verified with BLAKE3 on download |
 | 📄 **Document preview** | PDF, Word, Excel, PowerPoint, CSV, text and code open inside the app, no Office needed |
-| 🔄 **Folder backup** | Choose folders on your PC and new files are uploaded while the app is open or in the tray |
+| 🔄 **Automatic backup** | Windows: any folders, while the app is open or in the tray. Android: photo and video folders, even when the app is closed, on Wi-Fi only if you like |
 | 🔐 **End-to-end encryption** | Optional, covers names and contents of new files (Argon2id, XChaCha20-Poly1305) |
 | 📱 **Send from your phone** | Post a file to the NexDrive channel in Telegram and it shows up on your PC |
 | 🔎 **Accent-insensitive search** | Type `cafe` to find `Café` |
 | 👥 **Several accounts** | Sign in to more than one Telegram account; all of them keep syncing and transferring |
-| 🔔 **System tray** | Close the window and transfers go on; optionally start with Windows |
+| 🔔 **Keeps working** | Close the window and transfers go on in the Windows tray or behind an Android notification |
 | ⬆️ **Automatic updates** | Installed copies download new versions and check their signature; you choose when to restart |
-| ♿ **Accessible** | Full keyboard navigation, and names and states for screen readers through UI Automation |
-| 🌗 **Appearance** | Light, dark or match Windows; English and Vietnamese |
+| ♿ **Accessible** | Full keyboard navigation, and names and states for Windows screen readers through UI Automation |
+| 🌗 **Appearance** | Light, dark or match the system; English and Vietnamese |
 
 <table>
   <tr>
     <td><img src="docs/screenshots/files.png" alt="File list in the light theme"></td>
-    <td><img src="docs/screenshots/dark.png" alt="A photo folder in the dark theme"></td>
+    <td><img src="docs/screenshots/dark.png" alt="A spreadsheet preview in the dark theme"></td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="docs/screenshots/android-files.png" width="24%" alt="Files on Android">
+  <img src="docs/screenshots/android-photos.png" width="24%" alt="Photo timeline on Android">
+  <img src="docs/screenshots/android-excel.png" width="24%" alt="A spreadsheet preview on Android">
+  <img src="docs/screenshots/android-dark.png" width="24%" alt="The dark theme on Android">
+</p>
 
 ## How it works
 
 ```mermaid
 flowchart LR
-  A[Files on your PC] -->|split, encrypted if enabled| B[NexDrive]
+  A[Files on your PC or phone] -->|split, encrypted if enabled| B[NexDrive]
   B <-->|direct connection| C[(Private channel<br>in your Telegram account)]
-  D[Your phone] -->|send files to the channel| C
+  D[Any Telegram app] -->|send files to the channel| C
 ```
 
-NexDrive creates one private channel in your account and keeps everything there: your files, plus a journal that records the folder tree. The data on your PC is only a fast local copy. **Do not delete this channel.** Deleting it deletes your library.
+NexDrive creates one private channel in your account and keeps everything there: your files, plus a journal that records the folder tree. The data on your devices is only a fast local copy. **Do not delete this channel.** Deleting it deletes your library.
 
 The [architecture document](docs/ARCHITECTURE.md) has the details.
 
@@ -86,13 +120,13 @@ No. You sign in with your own account and your files stay in your own private ch
 By default, files sit on Telegram's servers like anything else you post in a channel. For more privacy, turn on end-to-end encryption in Settings. Nobody can recover a forgotten encryption password, and files uploaded before you turned it on stay unencrypted.
 
 **Where is my session stored?**
-In `%LOCALAPPDATA%\NexDrive`, encrypted with DPAPI for your Windows account. You can sign out in the app or revoke the session from Telegram's Devices screen.
+On Windows in `%LOCALAPPDATA%\NexDrive`, encrypted with DPAPI for your Windows account. On Android in the app's private storage, encrypted with a key from the Android Keystore and excluded from phone backups. You can sign out in the app or revoke the session from Telegram's Devices screen.
 
 **How do updates work?**
-The app looks at this repository's latest release every few hours. It only runs an installer whose manifest carries a valid Ed25519 signature from the NexDrive release key and whose SHA-256 matches. You can turn the check off in Settings. The portable `NexDrive.exe` tells you about new versions but does not replace itself.
+The app looks at this repository's latest release every few hours. It only opens an installer or APK whose manifest carries a valid Ed25519 signature from the NexDrive release key and whose SHA-256 matches. You can turn the check off in Settings. The portable `NexDrive.exe` tells you about new versions but does not replace itself.
 
 **How do I quit?**
-Closing the window keeps NexDrive in the system tray. Right-click its icon and choose **Quit**, or turn the tray off in Settings.
+On Windows, closing the window keeps NexDrive in the system tray. Right-click its icon and choose **Quit**, or turn the tray off in Settings.
 
 **Could my account be banned?**
 There is a risk. Telegram monitors accounts that use third-party apps and may ban them for abuse. Use it reasonably, and always keep another copy of important data somewhere else.
@@ -115,13 +149,13 @@ Not yet. macOS is planned.
 
 ## Status
 
-NexDrive is an early release. Start with files you can afford to lose, and [open an issue](https://github.com/tuancris/nex-drive/issues) if something breaks.
+NexDrive is an early release, and the Android app is brand new. Start with files you can afford to lose, and [open an issue](https://github.com/tuancris/nex-drive/issues) if something breaks.
 
 Not available yet: a code signing certificate, macOS.
 
 ## For developers
 
-You need Windows 10/11 x64, Rust 1.96 or later and Visual Studio Build Tools (C++). Building the installer also requires NSIS 3.
+For the Windows app you need Windows 10/11 x64, Rust 1.96 or later and Visual Studio Build Tools (C++). Building the installer also requires NSIS 3.
 
 ```powershell
 git clone https://github.com/tuancris/nex-drive.git
@@ -136,6 +170,9 @@ cargo test -p nex-telegram -- --ignored      # real handshake with Telegram's se
 | `app/` | Window, rendering, UI, thumbnails, DPAPI |
 | `crates/nex-core/` | Data model, SQLite, sync, transfers, encryption, simulated channel |
 | `crates/nex-telegram/` | Sign-in, session, storage channel |
+| `crates/nex-docs/` | Word, Excel, PowerPoint, CSV and text readers for the previews |
+| `crates/nex-android/` | The core as an Android library, driven with JSON over JNI |
+| `android/` | Android app (Kotlin, Jetpack Compose) |
 | `installer/` | Windows installer (NSIS) |
 
 <details>
@@ -149,7 +186,9 @@ $env:NEXDRIVE_API_HASH = "…"
 powershell -ExecutionPolicy Bypass -File tools\release.ps1   # creates dist\NexDrive-Setup.exe and dist\NexDrive.exe
 ```
 
-The script also signs the update manifest. In a fork, create your own key first and point `MANIFEST` and `PAGE` in `app/src/update.rs` to your repository:
+`tools\release-android.ps1` then adds `dist\NexDrive.apk`; the tools and signing key it needs are listed at the top of the script.
+
+Both scripts also sign an update manifest. In a fork, create your own key first and point the addresses in `app/src/update.rs`, `Update.kt` and `crates/nex-android/src/app.rs` to your repository:
 
 ```powershell
 cargo run -p nexdrive --example sign_update -- keygen $HOME\.nexdrive\update.key assets\update.pub

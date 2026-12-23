@@ -11,32 +11,12 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::*;
 use windows_numerics::Vector2;
 
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
-pub struct R {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
+pub use nex_docs::{Al, Pixels, R, r};
+
+trait Rect {
+    fn d2d(&self) -> D2D_RECT_F;
 }
-pub fn r(x: f32, y: f32, w: f32, h: f32) -> R {
-    R { x, y, w, h }
-}
-impl R {
-    pub fn has(&self, x: f32, y: f32) -> bool {
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
-    }
-    pub fn inset(&self, d: f32) -> R {
-        r(self.x + d, self.y + d, (self.w - 2.0 * d).max(0.0), (self.h - 2.0 * d).max(0.0))
-    }
-    pub fn right(&self) -> f32 {
-        self.x + self.w
-    }
-    pub fn bottom(&self) -> f32 {
-        self.y + self.h
-    }
-    pub fn hits(&self, o: &R) -> bool {
-        self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
-    }
+impl Rect for R {
     fn d2d(&self) -> D2D_RECT_F {
         D2D_RECT_F { left: self.x, top: self.y, right: self.right(), bottom: self.bottom() }
     }
@@ -55,12 +35,6 @@ impl C {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Al {
-    L,
-    C,
-    R,
-}
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Wt {
     Normal,
@@ -79,14 +53,6 @@ struct Key {
     h: u32,
     al: Al,
     wrap: bool,
-}
-
-#[derive(Debug)]
-pub struct Pixels {
-    pub w: u32,
-    pub h: u32,
-    /// BGRA with premultiplied alpha.
-    pub data: Vec<u8>,
 }
 
 /// Icon code for uploads.

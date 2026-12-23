@@ -3,12 +3,13 @@ resolver = "3"
 members = ["crates/*", "app"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 nex-core = { path = "crates/nex-core" }
+nex-docs = { path = "crates/nex-docs" }
 nex-telegram = { path = "crates/nex-telegram" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net"] }
 serde = { version = "1", features = ["derive"] }

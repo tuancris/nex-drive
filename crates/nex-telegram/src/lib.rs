@@ -25,6 +25,12 @@ use tokio::sync::mpsc;
 const CONNS: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Shown in the list of devices in Telegram.
+static DEVICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+pub fn set_device(name: &str) {
+    let _ = DEVICE.set(name.into());
+}
+
 struct Conn {
     client: Client,
     handle: SenderPoolHandle,
@@ -49,7 +55,7 @@ impl Tg {
         let mut updates = None;
         for i in 0..CONNS {
             let params = ConnectionParams {
-                device_model: "NexDrive".into(),
+                device_model: DEVICE.get().map_or("NexDrive", |s| s).into(),
                 app_version: env!("CARGO_PKG_VERSION").into(),
                 retry_policy: Box::new(NoRetries),
                 ..Default::default()
@@ -139,6 +145,13 @@ impl Tg {
         let _ = self.call(&tl::functions::auth::LogOut {}).await;
         self.session.forget();
         self.close();
+    }
+
+    /// Drops connections that probably died while the phone was asleep or changed networks. Requests retry on new ones.
+    pub fn reconnect(&self) {
+        for c in &self.conns {
+            c.handle.disconnect_from_dc(self.home());
+        }
     }
 
     pub fn close(&self) {

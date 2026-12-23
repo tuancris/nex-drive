@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 nex-core.workspace = true
+nex-docs.workspace = true
 nex-telegram.workspace = true
 tokio.workspace = true
 serde.workspace = true
@@ -20,10 +21,6 @@ ed25519-dalek = "3"
 getrandom = "0.3"
 windows-numerics = "0.3"
 windows-core = "0.62"
-# Previews of Office files.
-zip = { version = "9", default-features = false, features = ["deflate"] }
-roxmltree = "0.21"
-calamine = "0.38"
 
 [dependencies.windows]
 version = "0.62"
