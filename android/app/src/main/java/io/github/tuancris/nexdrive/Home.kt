@@ -170,7 +170,8 @@ fun HomeScreen() {
 @Composable
 private fun Message(d: SnackbarData) {
     val s = RoundedCornerShape(16.dp)
-    val ok = Nex.notes.firstOrNull()?.ok != false
+    // Kept for as long as the message is on screen: its note is gone before it has faded out.
+    val ok = remember(d) { Nex.notes.firstOrNull()?.ok != false }
     Row(
         Modifier.padding(horizontal = 16.dp, vertical = 10.dp).fillMaxWidth().shadow(10.dp, s).clip(s).background(th.card).border(1.dp, th.line, s).heightIn(min = 50.dp).padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
