@@ -1,4 +1,3 @@
 <paths>
     <files-path name="files" path="nexdrive/" />
-    <cache-path name="update" path="update/" />
 </paths>

@@ -1,9 +1,5 @@
 package io.github.tuancris.nexdrive
 
-import android.Manifest.permission.ACCESS_MEDIA_LOCATION
-import android.Manifest.permission.READ_EXTERNAL_STORAGE
-import android.Manifest.permission.READ_MEDIA_IMAGES
-import android.Manifest.permission.READ_MEDIA_VIDEO
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,7 +9,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
-import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.system.Os
 import android.system.OsConstants
@@ -22,36 +17,70 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
-/** Files on their way in and out: picked documents, shared files, camera folders and the Download folder. */
+/** Files on their way in and out: picked documents, shared files, watched folders and the Download folder. */
 object Folders {
     val out: File get() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "NexDrive")
 
-    val mediaPermissions: Array<String>
-        get() = if (Build.VERSION.SDK_INT >= 33) arrayOf(READ_MEDIA_IMAGES, READ_MEDIA_VIDEO, ACCESS_MEDIA_LOCATION)
-        else if (Build.VERSION.SDK_INT >= 29) arrayOf(READ_EXTERNAL_STORAGE, ACCESS_MEDIA_LOCATION)
-        else arrayOf(READ_EXTERNAL_STORAGE)
-
     private fun has(p: String) = NexApp.it.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
-    /** Access to all photos, not just to a few chosen ones. */
-    fun allowed() = if (Build.VERSION.SDK_INT >= 33) has(READ_MEDIA_IMAGES) && has(READ_MEDIA_VIDEO) else has(READ_EXTERNAL_STORAGE)
     fun canSave() = Build.VERSION.SDK_INT > 29 || has(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
 
-    class Media(val path: String, val name: String, val count: Int, val cover: Uri)
+    // ---- watched folders ----
 
-    /** Folders with photos or videos, the fullest first. */
-    fun media(c: Context): List<Media> {
-        val m = LinkedHashMap<String, Pair<Int, Uri>>()
-        for (base in listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)) {
-            @Suppress("DEPRECATION")
-            c.contentResolver.query(base, arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATA), null, null, "${MediaStore.MediaColumns.DATE_ADDED} DESC")?.use {
+    /** Where the system's folder picker starts. */
+    val camera: Uri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:DCIM/Camera")
+
+    /** Folders chosen since the app started: the core may not have reported them yet, but [release] must keep them. */
+    private val chosen = HashSet<String>()
+
+    fun watch(c: Context, tree: Uri) {
+        chosen.add(tree.toString())
+        c.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        Nex.send("backup_add", "path" to tree.toString(), "name" to "${label(tree.toString()).substringAfterLast('/')} (${deviceName()})")
+    }
+
+    /** `DCIM/Camera` for a chosen folder. */
+    fun label(path: String): String {
+        if (!path.startsWith("content:")) return path
+        val id = runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(path)) }.getOrDefault(path)
+        return id.substringAfter(':').trim('/').ifEmpty { t("Thẻ nhớ", "SD card") }
+    }
+
+    /** `false` if the user took the permission back or the folder was chosen in 0.4.0, which worked differently. */
+    fun readable(path: String) = NexApp.it.contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri.toString() == path }
+
+    /** Everything below a watched folder, for the core: `[address, name, size, seconds, [folders]]`. */
+    fun list(path: String): ByteArray? {
+        if (!readable(path)) return null
+        val tree = Uri.parse(path)
+        val out = JSONArray()
+        // Dot files are thumbnail caches, and photos that are still being written or already in the trash.
+        walk(NexApp.it, tree, emptyList(), { !it.startsWith(".") }) { u, n, size, at, dirs ->
+            if (size > 0) out.put(JSONArray().put(u.toString()).put(n).put(size).put(at / 1000).put(JSONArray(dirs)))
+        }
+        return out.toString().toByteArray()
+    }
+
+    private fun walk(c: Context, tree: Uri, top: List<String>, take: (String) -> Boolean, file: (Uri, String, Long, Long, List<String>) -> Unit) {
+        val cols = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        val todo = ArrayDeque(listOf(DocumentsContract.getTreeDocumentId(tree) to top))
+        while (todo.isNotEmpty()) {
+            val (id, dirs) = todo.removeFirst()
+            val q: Cursor = c.contentResolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, id), cols, null, null, null) ?: continue
+            q.use {
                 while (it.moveToNext()) {
-                    val dir = it.getString(1)?.let(::File)?.parent ?: continue
-                    val old = m[dir]
-                    m[dir] = (old?.first ?: 0) + 1 to (old?.second ?: Uri.withAppendedPath(base, it.getString(0)))
+                    val n = it.getString(1) ?: continue
+                    if (!take(n)) continue
+                    if (it.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        if (dirs.size < 60) todo.add(it.getString(0) to dirs + n)
+                    } else {
+                        file(DocumentsContract.buildDocumentUriUsingTree(tree, it.getString(0)), n, it.getLong(3), it.getLong(4), dirs)
+                    }
                 }
             }
         }
-        return m.map { (k, v) -> Media(k, File(k).name, v.first, v.second) }.sortedByDescending { it.count }
     }
 
     // ---- uploads ----
@@ -70,7 +99,7 @@ object Folders {
             Native.send(JSONObject().put("c", "upload").put("parent", parent).put("docs", a).toString())
         }
         NexApp.main.post {
-            if (v.isNotEmpty()) Nex.note(true, "${t("Đang tải lên", "Uploading")} ${v.size} ${t("file", if (v.size == 1) "file" else "files")}")
+            // The transfer bar shows what is on its way, so only problems need a message.
             if (bad > 0) Nex.note(false, "$bad ${t("file không đọc được", "could not be read")}")
             else if (v.isEmpty()) Nex.note(false, t("Không có file để tải lên", "Nothing to upload"))
         }
@@ -115,36 +144,17 @@ object Folders {
         val cr = c.contentResolver
         runCatching { cr.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         work {
-            val top = DocumentsContract.getTreeDocumentId(tree)
-            val cols = arrayOf(
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE,
-            )
-            val root = name(c, DocumentsContract.buildDocumentUriUsingTree(tree, top))
+            val root = name(c, DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree)))
             val v = ArrayList<Doc>()
-            val todo = ArrayDeque(listOf(top to listOf(root)))
-            while (todo.isNotEmpty()) {
-                val (id, dirs) = todo.removeFirst()
-                val q: Cursor = cr.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, id), cols, null, null, null) ?: continue
-                q.use {
-                    while (it.moveToNext()) {
-                        val n = it.getString(1) ?: continue
-                        if (it.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) {
-                            if (dirs.size < 60) todo.add(it.getString(0) to dirs + n)
-                        } else {
-                            v.add(Doc(DocumentsContract.buildDocumentUriUsingTree(tree, it.getString(0)).toString(), n, it.getLong(3), dirs))
-                        }
-                    }
-                }
-            }
+            walk(c, tree, listOf(root), { true }) { u, n, size, _, dirs -> v.add(Doc(u.toString(), n, size, dirs)) }
             enqueue(parent, v, 0)
         }
     }
 
     /** Nothing is waiting any more, so the grants from the file picker can go. Android keeps only a limited number. */
-    fun release() {
+    fun release(watched: Set<String>) {
         val cr = NexApp.it.contentResolver
-        for (p in cr.persistedUriPermissions) runCatching { cr.releasePersistableUriPermission(p.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        for (p in cr.persistedUriPermissions) if (p.uri.toString().let { it !in watched && it !in chosen }) runCatching { cr.releasePersistableUriPermission(p.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
     }
 
     /** Downloaded photos show up in the gallery. */

@@ -81,6 +81,8 @@ pub struct Config {
     /// `None`: the user has not chosen yet, see [`crate::win::default_english`].
     pub english: Option<bool>,
     pub list: bool,
+    /// Position in [`nex_core::SortBy::ALL`] and direction. `None`: newest first.
+    pub sort: Option<(usize, bool)>,
     pub api_id: i32,
     pub api_hash: String,
     pub accounts: Vec<Saved>,

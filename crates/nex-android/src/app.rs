@@ -28,6 +28,7 @@ pub struct Sys {
     pub unprotect: fn(&[u8]) -> Option<Vec<u8>>,
     pub open: fn(&Path) -> std::io::Result<std::fs::File>,
     pub stat: fn(&Path) -> std::io::Result<(u64, i64)>,
+    pub tree: fn(&Path) -> Option<Vec<(DocIn, i64)>>,
     pub may_backup: fn() -> bool,
 }
 
@@ -247,7 +248,7 @@ impl App {
             thumb: Box::new(sys.thumb),
             protect: sys.protect,
             unprotect: sys.unprotect,
-            os: Os { open: sys.open, stat: sys.stat, inbox: Some(self.0.root.join("inbox")), cache_limit: 512 << 20, may_backup: sys.may_backup },
+            os: Os { open: sys.open, stat: sys.stat, tree: sys.tree, inbox: Some(self.0.root.join("inbox")), cache_limit: 512 << 20, may_backup: sys.may_backup },
         }
     }
     fn protect(&self) -> Protect {
@@ -469,7 +470,7 @@ impl App {
                 "e": "transfers", "active": l.active, "queued": l.queued, "paused": l.paused, "failed": l.failed, "done": l.done, "flood": l.flood_secs,
                 "rows": l.rows.iter().map(|r| {
                     let st = match r.state { TState::Queued => 0, TState::Running => 1, TState::Paused => 2, TState::Done => 3, TState::Failed => 4 };
-                    json!([r.id, r.up, r.name, r.size, r.done, r.speed, st, r.error])
+                    json!([r.id, r.up, r.name, r.size, r.done, r.speed, st, r.error, r.at])
                 }).collect::<Vec<_>>(),
             }),
             Event::Changed => json!({ "e": "changed" }),
@@ -602,7 +603,7 @@ impl App {
                     "search" => View::Search(arg),
                     _ => View::Folder(arg),
                 };
-                Cmd::List { seq, view, sort: [SortBy::Name, SortBy::Date, SortBy::Size, SortBy::Kind][sort.min(3) as usize], desc }
+                Cmd::List { seq, view, sort: SortBy::ALL.get(sort as usize).copied().unwrap_or(SortBy::Date), desc }
             }
             In::Folders => Cmd::Folders,
             In::Mkdir { name, parent } => op(Op::Mkdir { id: new_id(), name, parent, ts }),

@@ -63,6 +63,8 @@ pub struct DocIn {
 pub enum Purpose {
     Open,
     Preview,
+    /// For the clipboard.
+    Copy,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +107,9 @@ pub struct Os {
     pub open: fn(&Path) -> std::io::Result<std::fs::File>,
     /// Its size and modification time in seconds.
     pub stat: fn(&Path) -> std::io::Result<(u64, i64)>,
+    /// Lists everything below a watched folder that is not a plain path, with modification times in seconds.
+    /// `None`: it is a plain path, or it cannot be read now.
+    pub tree: fn(&Path) -> Option<Vec<(DocIn, i64)>>,
     /// Copies made only to be uploaded; each one is deleted when its upload ends.
     pub inbox: Option<PathBuf>,
     /// Maximum size of the preview file cache.
@@ -117,6 +122,7 @@ impl Default for Os {
         Os {
             open: |p| std::fs::File::open(p),
             stat: |p| std::fs::metadata(p).map(|m| (m.len(), mtime(&m))),
+            tree: |_| None,
             inbox: None,
             cache_limit: 2 << 30,
             may_backup: || true,
@@ -139,7 +145,8 @@ pub struct Inner {
     pub(crate) mail: Mail,
     /// Sync and rebuild must not overlap.
     pub(crate) sync_lock: tokio::sync::Mutex<()>,
-    fetching: Mutex<HashSet<Id>>,
+    /// Downloads to the cache, with everyone who waits for them.
+    fetching: Mutex<HashMap<Id, Vec<Purpose>>>,
     thumbs: Semaphore,
     pub(crate) stream: tokio::sync::OnceCell<(u16, String)>,
     pub(crate) sizes: Mutex<()>,
@@ -542,7 +549,14 @@ impl Inner {
         }
         for b in self.store.backups()? {
             let root = PathBuf::from(&b.path);
-            if !root.is_dir() || !self.store.folder_ok(&b.folder)? {
+            if !self.store.folder_ok(&b.folder)? {
+                continue;
+            }
+            if let Some(docs) = (self.hooks.os.tree)(&root) {
+                self.scan_docs(&b, docs)?;
+                continue;
+            }
+            if !root.is_dir() {
                 continue;
             }
             let (mut ops, mut files, mut made) = (vec![], vec![], HashMap::new());
@@ -568,6 +582,39 @@ impl Inner {
             }
         }
         self.side()
+    }
+
+    /// One watched folder whose files are documents instead of paths.
+    fn scan_docs(&self, b: &Backup, docs: Vec<(DocIn, i64)>) -> Result<()> {
+        let mut new = vec![];
+        for (mut d, mt) in docs {
+            if now() - mt < 10 || !self.store.backup_changed(b.id, &d.path, d.size, mt)? {
+                continue;
+            }
+            // Uploads record what the file itself reports, which may differ from what the folder lists.
+            let Ok((size, mt)) = (self.hooks.os.stat)(Path::new(&d.path)) else { continue };
+            if size > 0 && self.store.backup_changed(b.id, &d.path, size, mt)? {
+                d.size = size;
+                new.push(d);
+            }
+        }
+        let (mut ops, mut made) = (vec![], HashMap::new());
+        let new: Vec<_> = new
+            .into_iter()
+            .map(|d| (d.dirs.iter().fold(b.folder.clone(), |p, n| self.ensure_dir(&p, n, &mut ops, &mut made)), d))
+            .collect();
+        if !ops.is_empty() {
+            self.commit(ops)?;
+        }
+        let mut n = 0;
+        for (par, d) in new {
+            n += self.store.add_transfer(true, "", &d.path, &par, &d.name, d.size, true)? as u32;
+        }
+        self.store.backup_scanned(b.id)?;
+        if n > 0 {
+            self.kick();
+        }
+        Ok(())
     }
 
     fn stop_task(&self, id: Option<i64>) {
@@ -648,15 +695,24 @@ impl Inner {
                 self.emit(Event::Thumb { id, path });
             }
             Cmd::Fetch { id, purpose } => {
-                if !self.fetching.lock().insert(id.clone()) {
-                    return Ok(());
+                {
+                    let mut f = self.fetching.lock();
+                    if let Some(v) = f.get_mut(&id) {
+                        if !v.contains(&purpose) {
+                            v.push(purpose);
+                        }
+                        return Ok(());
+                    }
+                    f.insert(id.clone(), vec![purpose]);
                 }
                 let r = match self.store.item(&id)? {
                     Some(it) => self.cached(&it, true).await,
                     None => Err(anyhow!(RemoteErr::NotFound)),
                 };
-                self.fetching.lock().remove(&id);
-                self.emit(Event::Ready { id, purpose, path: r.map_err(|e| e.to_string()) });
+                let r = r.map_err(|e| e.to_string());
+                for purpose in self.fetching.lock().remove(&id).unwrap_or_default() {
+                    self.emit(Event::Ready { id: id.clone(), purpose, path: r.clone() });
+                }
             }
             Cmd::Stream(id) => {
                 let url = crate::stream::url(&self, &id).await?;

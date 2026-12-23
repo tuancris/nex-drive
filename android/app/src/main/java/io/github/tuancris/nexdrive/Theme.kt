@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.DateFormat
+import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
@@ -100,6 +101,9 @@ fun human(n: Long): String {
     return "%.2f TB".format(Locale.ROOT, v)
 }
 fun date(s: Long): String = DateFormat.getDateInstance(DateFormat.MEDIUM, if (Nex.english) Locale.ENGLISH else Locale("vi")).format(Date(s * 1000))
+
+/** Date and time of day. */
+fun stamp(s: Long): String = SimpleDateFormat(if (Nex.english) "d MMM yyyy, HH:mm" else "dd/MM/yyyy HH:mm", Locale.ENGLISH).format(Date(s * 1000))
 
 fun iconOf(i: Item) = iconOf(i.cat, i.name)
 fun iconOf(cat: Int, name: String): Int = when (cat) {

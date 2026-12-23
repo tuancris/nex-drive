@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS transfers(id INTEGER PRIMARY KEY AUTOINCREMENT, up IN
   path TEXT NOT NULL, parent TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0,
   mtime INTEGER NOT NULL DEFAULT 0, hash TEXT NOT NULL DEFAULT '', enc INTEGER NOT NULL DEFAULT 0,
   replace INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0,
-  error TEXT NOT NULL DEFAULT '');
+  error TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS transfers_state ON transfers(state);
 CREATE TABLE IF NOT EXISTS tparts(transfer INTEGER NOT NULL, vol INTEGER NOT NULL, file_id INTEGER NOT NULL,
   rid INTEGER NOT NULL, bits BLOB NOT NULL, msg INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(transfer, vol)) WITHOUT ROWID;
@@ -247,6 +247,11 @@ impl Store {
         let c = Connection::open(path)?;
         c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000;")?;
         c.execute_batch(SCHEMA)?;
+        // Up to 0.4.0 transfers had no time.
+        let timed: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('transfers') WHERE name = 'at')", [], |r| r.get(0))?;
+        if !timed {
+            c.execute_batch("ALTER TABLE transfers ADD COLUMN at INTEGER NOT NULL DEFAULT 0")?;
+        }
         c.execute("UPDATE transfers SET state = 0 WHERE state = 1", [])?;
         Ok(Store(Mutex::new(c)))
     }
@@ -507,7 +512,8 @@ impl Store {
                     let name = || natural_cmp(ka, kb).then_with(|| a.id.cmp(&b.id));
                     let o = match sort {
                         SortBy::Name => name(),
-                        SortBy::Date => a.mtime.cmp(&b.mtime).then_with(name),
+                        SortBy::Date => a.created.cmp(&b.created).then_with(name),
+                        SortBy::Modified => a.mtime.cmp(&b.mtime).then_with(name),
                         SortBy::Size => a.size.cmp(&b.size).then_with(name),
                         SortBy::Kind => (a.cat as u8, ext(&a.name)).cmp(&(b.cat as u8, ext(&b.name))).then_with(name),
                     };
@@ -685,8 +691,8 @@ impl Store {
     pub fn set_tstate(&self, id: Option<i64>, from: &[TState], to: TState, err: &str) -> Result<usize> {
         let from: Vec<String> = from.iter().map(|s| (*s as u8).to_string()).collect();
         Ok(self.0.lock().execute(
-            &format!("UPDATE transfers SET state = ?2, error = ?3 WHERE (?1 IS NULL OR id = ?1) AND state IN ({})", from.join(",")),
-            params![id, to as u8, err],
+            &format!("UPDATE transfers SET state = ?2, error = ?3, at = ?4 WHERE (?1 IS NULL OR id = ?1) AND state IN ({})", from.join(",")),
+            params![id, to as u8, err, now()],
         )?)
     }
     pub fn set_tdone(&self, id: i64, done: u64) -> Result<()> {
@@ -731,9 +737,9 @@ impl Store {
         }
         l.rows = c
             .prepare_cached(
-                "SELECT id,up,name,size,done,state,error FROM transfers
+                "SELECT id,up,name,size,done,state,error,at FROM transfers
                  ORDER BY CASE state WHEN 1 THEN 0 WHEN 4 THEN 1 WHEN 2 THEN 2 WHEN 0 THEN 3 ELSE 4 END,
-                 CASE state WHEN 3 THEN -id ELSE id END LIMIT 100",
+                 CASE state WHEN 3 THEN -at ELSE 0 END, CASE state WHEN 3 THEN -id ELSE id END LIMIT 100",
             )?
             .query_map([], |r| {
                 Ok(Transfer {
@@ -745,6 +751,7 @@ impl Store {
                     speed: 0,
                     state: TState::from_u8(r.get(5)?),
                     error: r.get(6)?,
+                    at: r.get(7)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -819,5 +826,26 @@ impl Store {
         let mut v: Vec<Item> = c.prepare_cached(&sql)?.query_map([], item)?.collect::<Result<_, _>>()?;
         v.sort_by(|a, b| natural_cmp(&fold(&a.name), &fold(&b.name)));
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_without_transfer_times_is_upgraded() {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("old.db");
+        let c = Connection::open(&p).unwrap();
+        c.execute_batch(&SCHEMA.replace(", at INTEGER NOT NULL DEFAULT 0", "")).unwrap();
+        c.execute("INSERT INTO transfers(up,node,path,name,state) VALUES(1,'n','p','old.txt',3)", []).unwrap();
+        assert!(c.prepare("SELECT at FROM transfers").is_err());
+        drop(c);
+        for _ in 0..2 {
+            let s = Store::open(&p).unwrap();
+            let l = s.transfers().unwrap();
+            assert_eq!((l.rows[0].name.as_str(), l.rows[0].at), ("old.txt", 0));
+        }
     }
 }

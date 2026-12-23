@@ -103,6 +103,7 @@ nex-drive/
 - **Closing:** the close button (`SC_CLOSE`) hides the window in the tray. A bare `WM_CLOSE` always quits, which the installer relies on.
 - **One copy:** a second launch hands its files to the running copy and exits.
 - **Dragging out:** virtual files (`CFSTR_FILECONTENTS`) read straight from Telegram as streams. The data object lives in the multithreaded apartment, so reads do not block the window.
+- **Copying:** chats and mail programs only accept real files, so up to 1 GB is first downloaded to the cache and then offered as `CF_HDROP`. A single picture can also be copied as pixels (`CF_DIB`). Folders and larger selections use the virtual files from above, which only Explorer understands.
 - **Screen readers:** each frame records its controls; AccessKit exposes them through UI Automation, only while something is listening.
 - **Updates:** `update.json` in the latest release names the version and the SHA-256 of the installer and is signed with Ed25519. The public key is `assets/update.pub`.
 
@@ -112,9 +113,11 @@ nex-drive/
 - **Sign-in:** phone number first. After the code is sent, a button opens the Telegram chat that receives it. Back in NexDrive, text copied after that moment is searched for a code. The QR code is for Telegram on another device.
 - **Secrets:** the session and the vault key are encrypted with an AES key from the Android Keystore. Phone backups exclude all app data.
 - **Uploads:** picked files are read in place through persisted `content://` permissions. Files shared from other apps are copied to an inbox first, because that permission ends with the app.
+- **Permissions:** no access to photos or storage and no permission to install apps. Everything goes through the system's pickers; the only storage permission is for saving to Download on Android 9 and 10.
+- **Watched folders:** chosen in the system's folder picker, which leaves a persisted `content://` tree permission. The core asks Kotlin for a listing and compares it with what it uploaded before.
 - **In the background:** a foreground service while files move. Photo backup uses two `JobScheduler` jobs that take turns waiting for new photos (scheduling a job again under its own number would stop it while it runs), plus an hourly one.
 - **Previews:** `PdfRenderer` for PDF. Other documents become HTML without scripts, shown in a web view that cannot reach the network or the phone's files.
-- **Updates:** `update-android.json`, signed with the same Ed25519 key. Android also refuses an APK signed with a different certificate.
+- **Updates:** `update-android.json`, signed with the same Ed25519 key. The browser downloads the APK. Android refuses an APK signed with a different certificate.
 
 ## Not done yet
 

@@ -59,5 +59,7 @@ object Native {
     @JvmStatic fun openFd(uri: String): Int =
         runCatching { NexApp.it.contentResolver.openFileDescriptor(Uri.parse(uri), "r")?.let(ParcelFileDescriptor::detachFd) }.getOrNull() ?: -1
 
+    @JvmStatic fun tree(path: String): ByteArray? = runCatching { Folders.list(path) }.getOrNull()
+
     @JvmStatic fun mayBackup(): Boolean = Net.mayBackup()
 }

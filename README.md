@@ -38,7 +38,7 @@
 
 ### Android
 
-1. [Download `NexDrive.apk`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.apk) on your phone and open it. Android asks once for permission to install apps from your browser.
+1. [Download `NexDrive.apk`](https://github.com/tuancris/nex-drive/releases/latest/download/NexDrive.apk) on your phone and open it. Android asks once for permission to install apps from your browser, and may offer to scan the app first, because it does not come from Google Play. NexDrive itself asks for very little: it cannot read your photos, contacts or messages, only the files and folders you pick.
 2. Enter your phone number. Telegram sends a login code to the Telegram app **on the same phone**: tap **Open Telegram to get the code**, copy the message and come back. NexDrive fills in the code by itself.
 
 Is Telegram on another device? Choose the QR code on the sign-in screen and scan it from there. The app needs Android 9 or later and a 64-bit ARM phone, which covers nearly every phone sold in recent years.
@@ -68,19 +68,19 @@ Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tua
 
 | | |
 |---|---|
-| 🗂 **Real folders** | Nested folders, rename, stars, trash with undo; drag files in from Explorer and back out, or share them to NexDrive from any Android app |
+| 🗂 **Real folders** | Nested folders, rename, stars, trash with undo; drag files in from Explorer and back out, copy them with Ctrl+C straight into a chat, or share them to NexDrive from any Android app |
 | 🖼 **Photos and videos** | Monthly timeline, in-app viewer with zoom; videos stream without a full download (in the app on Android, in your browser on Windows) |
 | 📚 **Collections** | Group files from different folders without duplicating data |
 | ⚡ **Parallel transfers** | Several parts of a file move at once; pause and resume, even after restarting the app |
 | 📦 **Large files** | Split automatically above Telegram's limit, then rejoined and verified with BLAKE3 on download |
 | 📄 **Document preview** | PDF, Word, Excel, PowerPoint, CSV, text and code open inside the app, no Office needed |
-| 🔄 **Automatic backup** | Windows: any folders, while the app is open or in the tray. Android: photo and video folders, even when the app is closed, on Wi-Fi only if you like |
+| 🔄 **Automatic backup** | Windows: any folders, while the app is open or in the tray. Android: the folders you choose, such as the camera's, even when the app is closed, on Wi-Fi only if you like |
 | 🔐 **End-to-end encryption** | Optional, covers names and contents of new files (Argon2id, XChaCha20-Poly1305) |
 | 📱 **Send from your phone** | Post a file to the NexDrive channel in Telegram and it shows up on your PC |
 | 🔎 **Accent-insensitive search** | Type `cafe` to find `Café` |
 | 👥 **Several accounts** | Sign in to more than one Telegram account; all of them keep syncing and transferring |
 | 🔔 **Keeps working** | Close the window and transfers go on in the Windows tray or behind an Android notification |
-| ⬆️ **Automatic updates** | Installed copies download new versions and check their signature; you choose when to restart |
+| ⬆️ **Automatic updates** | Installed copies look for new, signed versions. Windows updates itself when you say so; Android opens the download in your browser |
 | ♿ **Accessible** | Full keyboard navigation, and names and states for Windows screen readers through UI Automation |
 | 🌗 **Appearance** | Light, dark or match the system; English and Vietnamese |
 
@@ -123,7 +123,7 @@ By default, files sit on Telegram's servers like anything else you post in a cha
 On Windows in `%LOCALAPPDATA%\NexDrive`, encrypted with DPAPI for your Windows account. On Android in the app's private storage, encrypted with a key from the Android Keystore and excluded from phone backups. You can sign out in the app or revoke the session from Telegram's Devices screen.
 
 **How do updates work?**
-The app looks at this repository's latest release every few hours. It only opens an installer or APK whose manifest carries a valid Ed25519 signature from the NexDrive release key and whose SHA-256 matches. You can turn the check off in Settings. The portable `NexDrive.exe` tells you about new versions but does not replace itself.
+The app looks at this repository's latest release every few hours. It only accepts a manifest with a valid Ed25519 signature from the NexDrive release key, and on Windows the SHA-256 of the installer has to match too. On Android your browser downloads the APK, and Android refuses one that is not signed like the installed app. You can turn the check off in Settings. The portable `NexDrive.exe` tells you about new versions but does not replace itself.
 
 **How do I quit?**
 On Windows, closing the window keeps NexDrive in the system tray. Right-click its icon and choose **Quit**, or turn the tray off in Settings.

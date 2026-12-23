@@ -2,6 +2,7 @@
 use crate::app::Sys;
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JValue};
 use jni::{JNIEnv, JavaVM};
+use nex_core::DocIn;
 use std::fs::File;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -79,6 +80,18 @@ fn stat(p: &Path) -> std::io::Result<(u64, i64)> {
     Ok((m.len(), t))
 }
 
+/// Folders the user chose in the system's picker: `[address, name, size, seconds, [folders]]` for each file.
+fn tree(p: &Path) -> Option<Vec<(DocIn, i64)>> {
+    let uri = p.to_str().filter(|s| s.starts_with("content:"))?;
+    let b = call(|env, c| {
+        let s = env.new_string(uri)?;
+        let r = env.call_static_method(c, "tree", "(Ljava/lang/String;)[B", &[JValue::Object(&s)])?.l()?;
+        array(env, r)
+    })??;
+    let v: Vec<(String, String, u64, i64, Vec<String>)> = serde_json::from_slice(&b).ok()?;
+    Some(v.into_iter().map(|(path, name, size, at, dirs)| (DocIn { path, name, dirs, size }, at)).collect())
+}
+
 pub fn sys() -> Sys {
     Sys {
         emit: |s| {
@@ -93,6 +106,7 @@ pub fn sys() -> Sys {
         unprotect: |b| bytes("open", b),
         open,
         stat,
+        tree,
         may_backup: || call(|env, c| env.call_static_method(c, "mayBackup", "()Z", &[])?.z()).unwrap_or(false),
     }
 }

@@ -191,9 +191,20 @@ pub enum View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy {
     Name,
+    /// When the item arrived in the library.
     Date,
     Size,
     Kind,
+    /// When the file itself was last changed.
+    Modified,
+}
+impl SortBy {
+    /// Their numbers are saved in settings, so new ones go at the end.
+    pub const ALL: [SortBy; 5] = [SortBy::Name, SortBy::Date, SortBy::Size, SortBy::Kind, SortBy::Modified];
+    /// Newest and largest first is what people look for; names and types read better from the start.
+    pub fn starts_desc(self) -> bool {
+        matches!(self, SortBy::Date | SortBy::Size | SortBy::Modified)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +255,8 @@ pub struct Transfer {
     pub speed: u64,
     pub state: TState,
     pub error: String,
+    /// Time of the last change of state: when a finished transfer finished. 0 if unknown.
+    pub at: i64,
 }
 
 #[derive(Clone, Debug, Default)]

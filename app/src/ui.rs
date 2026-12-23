@@ -50,6 +50,8 @@ pub enum Act {
     NewFolder,
     Open,
     Download(bool),
+    /// `true`: the picture itself instead of the file.
+    Copy(bool),
     Star(bool),
     Trash,
     Restore,
@@ -123,6 +125,17 @@ pub enum Field {
     Search,
     A,
     B,
+}
+
+/// Largest selection that is downloaded for the clipboard; the cache keeps twice as much.
+const COPY_LIMIT: u64 = 1 << 30;
+
+/// Files on their way to the clipboard, one after the other.
+struct Copying {
+    now: Id,
+    left: std::collections::VecDeque<(Id, String, u64)>,
+    paths: Vec<PathBuf>,
+    picture: bool,
 }
 
 pub enum Screen {
@@ -302,6 +315,7 @@ pub struct Ui {
     pub menu: Option<Menu>,
     pub viewer: Option<Viewer>,
     opening: Option<(Id, String, u64, u64)>,
+    copying: Option<Copying>,
     toasts: Vec<Toast>,
     pub search: Edit,
     pub fa: Edit,
@@ -339,6 +353,7 @@ impl Ui {
         let mut cfg = Config::load();
         cfg.wipe();
         nex_core::lang::set_english(cfg.english.unwrap_or_else(win::default_english));
+        let (sort, desc) = cfg.sort.and_then(|(i, d)| Some((*SortBy::ALL.get(i)?, d))).unwrap_or((SortBy::Date, true));
         let mut search = Edit::new("");
         search.icon = Some('\u{E721}');
         let mut ui = Ui {
@@ -365,8 +380,8 @@ impl Ui {
             items: Default::default(),
             crumbs: vec![],
             seq: 0,
-            sort: SortBy::Name,
-            desc: false,
+            sort,
+            desc,
             sel: HashSet::new(),
             cur: None,
             anchor: 0,
@@ -390,6 +405,7 @@ impl Ui {
             menu: None,
             viewer: None,
             opening: None,
+            copying: None,
             toasts: vec![],
             search,
             fa: Edit::default(),
@@ -487,6 +503,7 @@ impl Ui {
         self.menu = None;
         self.viewer = None;
         self.opening = None;
+        self.copying = None;
         self.thumbs.clear();
         self.back.clear();
         self.albums.clear();
@@ -808,6 +825,7 @@ impl Ui {
                     *rows = out;
                 }
             }
+            Event::Ready { id, purpose: Purpose::Copy, path } => self.copy_next(id, path),
             Event::Ready { id, path, .. } => {
                 self.opening = None;
                 match path {
@@ -951,15 +969,18 @@ impl Ui {
                 let mk = |s: SortBy, l: &str| mi(if self.sort == s { '\u{E73E}' } else { ' ' }, l, Act::Sort(s));
                 let items = vec![
                     mk(SortBy::Name, t("Tên", "Name")),
-                    mk(SortBy::Date, t("Ngày sửa", "Date modified")),
+                    mk(SortBy::Date, t("Ngày tải lên", "Date uploaded")),
+                    mk(SortBy::Modified, t("Ngày sửa file", "Date modified")),
                     mk(SortBy::Size, t("Dung lượng", "Size")),
                     mk(SortBy::Kind, t("Loại", "Type")),
                 ];
                 self.menu = Some(Menu { x: self.w - 260.0, y: TB + BAR - 6.0, items });
             }
             Act::Sort(s) => {
-                self.desc = if self.sort == s { !self.desc } else { matches!(s, SortBy::Date | SortBy::Size) };
+                self.desc = if self.sort == s { !self.desc } else { s.starts_desc() };
                 self.sort = s;
+                self.cfg.sort = SortBy::ALL.iter().position(|x| *x == s).map(|i| (i, self.desc));
+                self.cfg.save();
                 self.reload();
             }
             Act::Grid => {
@@ -1122,6 +1143,7 @@ impl Ui {
                     self.modal = Some(Modal::Info(it, p.join(" › ")));
                 }
             }
+            Act::Copy(picture) => self.copy(ids, picture),
             Act::Unselect => self.sel.clear(),
             Act::Panel => self.panel = !self.panel,
             Act::Pause(i) => self.send(Cmd::Pause(i)),
@@ -1406,6 +1428,54 @@ impl Ui {
         }
     }
 
+    /// Puts files on the clipboard, so that they can be pasted into a chat, a mail or a folder.
+    fn copy(&mut self, ids: Vec<Id>, picture: bool) {
+        let Some(e) = self.engine.clone() else { return };
+        let items: Vec<Item> = ids.iter().filter_map(|id| e.inner.store.item(id).ok().flatten()).collect();
+        if items.is_empty() {
+            return;
+        }
+        self.copying = None;
+        self.opening = None;
+        // Chats only accept real files, which have to be here first. Folders and very large selections are
+        // pasted into Explorer, which can fetch them while it copies.
+        if items.iter().any(Item::is_folder) || items.iter().map(|i| i.size).sum::<u64>() > COPY_LIMIT {
+            return match crate::drag::copy(e, ids) {
+                Ok(()) => self.toast(true, t("Đã sao chép, dán vào một thư mục trên máy", "Copied. Paste it into a folder on this PC"), None),
+                Err(e) => self.toast(false, &e.message(), None),
+            };
+        }
+        let mut left: std::collections::VecDeque<_> = items.into_iter().map(|i| (i.id, i.name, i.size)).collect();
+        let now = left.pop_front().unwrap();
+        self.copying = Some(Copying { now: now.0.clone(), left, paths: vec![], picture });
+        self.copy_fetch(now);
+    }
+    fn copy_fetch(&mut self, (id, name, size): (Id, String, u64)) {
+        self.opening = Some((id.clone(), name, 0, size));
+        self.send(Cmd::Fetch { id, purpose: Purpose::Copy });
+    }
+    /// One more file is in the cache.
+    fn copy_next(&mut self, id: Id, path: Result<PathBuf, String>) {
+        // A newer copy may have replaced the one this file belongs to.
+        let Some(mut c) = self.copying.take_if(|c| c.now == id) else { return };
+        self.opening = None;
+        match path {
+            Ok(p) => c.paths.push(p),
+            Err(e) => return self.toast(false, &e, None),
+        }
+        if let Some(next) = c.left.pop_front() {
+            c.now = next.0.clone();
+            self.copying = Some(c);
+            return self.copy_fetch(next);
+        }
+        let ok = if c.picture { crate::media::decode(&c.paths[0], 16384).is_some_and(|p| win::copy_picture(&p)) } else { win::copy_files(&c.paths) };
+        if ok {
+            self.toast(true, t("Đã sao chép, bấm Ctrl+V để dán", "Copied. Press Ctrl+V to paste"), None)
+        } else {
+            self.toast(false, t("Không sao chép được", "Could not copy"), None)
+        }
+    }
+
     fn item_menu(&mut self) {
         let sel: Vec<&Item> = self.items.iter().filter(|i| self.sel.contains(&i.id)).collect();
         let Some(first) = sel.first() else { return };
@@ -1419,6 +1489,11 @@ impl Ui {
             if one {
                 v.push(mi('\u{E8E5}', t("Mở", "Open"), Act::Open));
             }
+            v.push(mi('\u{E8C8}', t("Sao chép", "Copy"), Act::Copy(false)));
+            if one && first.cat == Cat::Image {
+                v.push(mi(icons::PICTURE, t("Sao chép dạng ảnh", "Copy as picture"), Act::Copy(true)));
+            }
+            v.push(None);
             v.push(mi('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)));
             v.push(mi('\u{E838}', t("Tải xuống vào…", "Download to…"), Act::Download(true)));
             v.push(None);
@@ -1858,6 +1933,7 @@ impl Ui {
                 LEFT | UP => self.step_viewer(-1),
                 RIGHT | DOWN => self.step_viewer(1),
                 ENTER => self.act(Act::ViewerOpen),
+                _ if ch('C') => self.act(Act::Copy(false)),
                 DEL => self.act(Act::Trash),
                 _ => {}
             };
@@ -1867,6 +1943,7 @@ impl Ui {
             _ if ch('A') => self.sel = self.items.iter().map(|i| i.id.clone()).collect(),
             _ if ch('U') => self.act(Act::UploadFiles),
             _ if ch('D') => self.act(Act::Download(false)),
+            _ if ch('C') && self.view != View::Trash => self.act(Act::Copy(false)),
             _ if ctrl && shift && k == b'N' as u16 => self.act(Act::NewFolder),
             0x74 => self.act(Act::Sync),
             0x71 => self.act(Act::Rename),
@@ -2450,7 +2527,8 @@ impl Ui {
     fn sort_label(&mut self) -> (&'static str, f32) {
         let s = match self.sort {
             SortBy::Name => t("Tên", "Name"),
-            SortBy::Date => t("Ngày sửa", "Date modified"),
+            SortBy::Date => t("Ngày tải lên", "Date uploaded"),
+            SortBy::Modified => t("Ngày sửa file", "Date modified"),
             SortBy::Size => t("Dung lượng", "Size"),
             SortBy::Kind => t("Loại", "Type"),
         };
@@ -2647,7 +2725,7 @@ impl Ui {
         if it.is_folder() {
             name += &format!(", {}", t("thư mục", "folder"));
         } else {
-            name += &format!(", {}, {}", human(it.size), date(it.mtime));
+            name += &format!(", {}, {}", human(it.size), stamp(it.created));
         }
         if it.starred {
             name += &format!(", {}", t("có gắn sao", "starred"));
@@ -2666,7 +2744,7 @@ impl Ui {
                 self.g.text(&it.name, r(q.x + 80.0, q.y, q.w - 90.0 - right, q.h), 13.5, Wt::Normal, Al::L, th.text);
                 let size = if it.is_folder() { "—".into() } else { human(it.size) };
                 self.g.text(&size, r(q.right() - right, q.y, 90.0, q.h), 12.5, Wt::Normal, Al::R, th.sub);
-                self.g.text(&date(it.mtime), r(q.right() - 150.0, q.y, 138.0, q.h), 12.5, Wt::Normal, Al::R, th.sub);
+                self.g.text(&stamp(it.created), r(q.right() - 150.0, q.y, 138.0, q.h), 12.5, Wt::Normal, Al::R, th.sub);
                 if it.starred {
                     self.g.icon('\u{E735}', r(q.right() - right - 20.0, q.y, 18.0, q.h), 12.0, th.star);
                 }
@@ -2696,7 +2774,7 @@ impl Ui {
                 self.g.stroke(q, 12.0, if sel { th.accent } else { th.line }, if sel { 1.5 } else { 1.0 });
                 self.g.icon(icon, r(q.x + 8.0, q.y + ph + 7.0, 22.0, 18.0), 14.5, white);
                 self.g.text(&it.name, r(q.x + 33.0, q.y + ph + 6.0, q.w - 42.0, 20.0), 13.0, Wt::Semi, Al::L, th.text);
-                let s = format!("{} · {}", human(it.size), date(it.mtime));
+                let s = format!("{} · {}", human(it.size), stamp(it.created));
                 self.g.text(&s, r(q.x + 33.0, q.y + ph + 26.0, q.w - 42.0, 18.0), 11.5, Wt::Normal, Al::L, th.sub);
                 self.badges(it, q.right() - 12.0, q.y + 12.0);
                 r(q.x + 13.0, q.y + 13.0, 22.0, 22.0)
@@ -2750,6 +2828,7 @@ impl Ui {
             vec![('\u{E7A7}', t("Khôi phục", "Restore"), Act::Restore), ('\u{E74D}', t("Xoá vĩnh viễn", "Delete forever"), Act::PurgeAsk)]
         } else {
             vec![
+                ('\u{E8C8}', t("Sao chép (Ctrl+C)", "Copy (Ctrl+C)"), Act::Copy(false)),
                 ('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)),
                 if starred {
                     ('\u{E735}', t("Bỏ gắn sao", "Unstar"), Act::Star(false))
@@ -2844,6 +2923,7 @@ impl Ui {
                 TState::Running => format!("{} / {} · {}/s", human(x.done), human(x.size), human(x.speed)),
                 TState::Queued => t("Đang chờ", "Queued").into(),
                 TState::Paused => format!("{} · {}", t("Tạm dừng", "Paused"), human(x.done)),
+                TState::Done if x.at > 0 => format!("{} · {}", human(x.size), stamp(x.at)),
                 TState::Done => human(x.size),
                 TState::Failed => x.error.clone(),
             };
@@ -2951,7 +3031,7 @@ impl Ui {
             self.g.shadow(q, 12.0, 12.0, 0.3);
             self.g.round(q, 12.0, th.card);
             self.g.stroke(q, 12.0, th.line, 1.0);
-            self.g.text(&format!("{} {name}", t("Đang mở", "Opening")), r(q.x + 16.0, q.y + 4.0, q.w - 32.0, 26.0), 13.0, Wt::Normal, Al::L, th.text);
+            self.g.text(&format!("{} {name}", if self.copying.is_some() { t("Đang sao chép", "Copying") } else { t("Đang mở", "Opening") }), r(q.x + 16.0, q.y + 4.0, q.w - 32.0, 26.0), 13.0, Wt::Normal, Al::L, th.text);
             let b = r(q.x + 16.0, q.y + 33.0, q.w - 32.0, 4.0);
             self.g.round(b, 2.0, th.line);
             self.g.round(r(b.x, b.y, (b.w * d as f32 / n.max(1) as f32).max(4.0), 4.0), 2.0, th.accent);
@@ -3002,6 +3082,11 @@ pub fn date(ts: i64) -> String {
     let (y, m, d) = civil(ts);
     format!("{d:02}/{m:02}/{y}")
 }
+/// Date and time of day.
+pub fn stamp(ts: i64) -> String {
+    let s = (ts + win::tz_offset()).rem_euclid(86400);
+    format!("{} {:02}:{:02}", date(ts), s / 3600, s / 60 % 60)
+}
 
 #[cfg(test)]
 mod tests {
@@ -3011,5 +3096,6 @@ mod tests {
         assert_eq!(d(0), (1970, 1, 1));
         assert_eq!(d(951_782_400), (2000, 2, 29));
         assert_eq!(d(1_798_675_200), (2026, 12, 31));
+        assert_eq!(super::stamp(1_798_675_200 + 15 * 3600 + 32 * 60 + 59 - super::win::tz_offset()), "31/12/2026 15:32");
     }
 }

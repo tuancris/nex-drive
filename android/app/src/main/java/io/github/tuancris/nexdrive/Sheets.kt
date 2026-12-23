@@ -90,10 +90,10 @@ fun AddSheet(pick: (Array<String>) -> Unit, tree: () -> Unit) = Sheet(::close) {
 @Composable
 fun SortSheet() = Sheet(::close) {
     Title(t("Sắp xếp", "Sort"))
-    listOf(t("Tên", "Name"), t("Ngày sửa", "Date modified"), t("Dung lượng", "Size"), t("Loại", "Type")).forEachIndexed { n, label ->
+    listOf(t("Tên", "Name"), t("Ngày tải lên", "Date uploaded"), t("Dung lượng", "Size"), t("Loại", "Type"), t("Ngày sửa file", "Date modified")).forEachIndexed { n, label ->
         val on = Nex.sort == n
         MenuRow(if (on) R.drawable.i_checkmark else R.drawable.i_text_sort_ascending, label, tint = if (on) th.accent else th.text, sub = if (on) if (Nex.desc) t("Giảm dần, bấm để đảo", "Descending, tap to reverse") else t("Tăng dần, bấm để đảo", "Ascending, tap to reverse") else null) {
-            Nex.order(n, if (on) !Nex.desc else n == 1 || n == 2)
+            Nex.order(n, if (on) !Nex.desc else n == 1 || n == 2 || n == 4)
             if (!on) close()
         }
     }
@@ -106,7 +106,7 @@ fun ItemSheet(i: Item) = Sheet(::close, true) {
         Pic(iconOf(i), 40.dp)
         Column(Modifier.padding(start = 14.dp)) {
             Txt(i.name, weight = FontWeight.SemiBold, lines = 2)
-            Txt(if (i.folder) t("Thư mục", "Folder") else "${human(i.size)} · ${date(i.mtime)}", size = 13.sp, color = th.sub)
+            Txt(if (i.folder) t("Thư mục", "Folder") else "${human(i.size)} · ${stamp(i.created)}", size = 13.sp, color = th.sub)
         }
     }
     val one = listOf(i.id)
@@ -231,7 +231,7 @@ private fun Row(x: Transfer) = Row(Modifier.fillMaxWidth().padding(start = 20.dp
             0 -> t("Đang chờ", "Queued")
             1 -> if (x.done == 0L) t("Đang chuẩn bị…", "Preparing…") else if (x.up && x.done >= x.size) t("Đã tải lên, chờ Telegram nhận", "Uploaded, waiting for Telegram") else "${human(x.done)} / ${human(x.size)} · ${human(x.speed)}/s"
             2 -> "${t("Tạm dừng", "Paused")} · ${human(x.done)} / ${human(x.size)}"
-            3 -> human(x.size)
+            3 -> if (x.at > 0) "${human(x.size)} · ${stamp(x.at)}" else human(x.size)
             else -> x.error
         }
         Txt(s, size = 12.sp, color = if (x.state == 4) th.danger else th.sub, lines = 2)
@@ -278,7 +278,7 @@ fun Dialogs(d: Dialog) {
                     val i = d.i
                     for ((k, x) in listOf(
                         t("Tên", "Name") to i.name, t("Dung lượng", "Size") to if (i.folder) "—" else "${human(i.size)} (${i.size} byte)",
-                        t("Ngày sửa", "Modified") to date(i.mtime), t("Ngày thêm", "Added") to date(i.created), t("Mã hoá", "Encrypted") to if (i.enc) t("Có", "Yes") else t("Không", "No"),
+                        t("Ngày sửa", "Modified") to stamp(i.mtime), t("Ngày thêm", "Added") to stamp(i.created), t("Mã hoá", "Encrypted") to if (i.enc) t("Có", "Yes") else t("Không", "No"),
                     )) Column { Txt(k, size = 12.sp, color = th.sub); Txt(x) }
                 }
             },

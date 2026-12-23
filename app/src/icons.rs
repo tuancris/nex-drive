@@ -17,6 +17,7 @@ pub fn svg(c: char) -> Option<&'static str> {
         '\u{F3B1}' => include_str!("../../assets/icons/sign_out.svg"),
         '\u{E7A7}' => include_str!("../../assets/icons/arrow_undo.svg"),
         '\u{E8E5}' => include_str!("../../assets/icons/open.svg"),
+        '\u{E8C8}' => include_str!("../../assets/icons/copy.svg"),
         '\u{E896}' => include_str!("../../assets/icons/arrow_download.svg"),
         '\u{E838}' => include_str!("../../assets/icons/folder_open.svg"),
         '\u{E8DE}' => include_str!("../../assets/icons/folder_arrow_right.svg"),
@@ -64,9 +65,11 @@ pub fn svg(c: char) -> Option<&'static str> {
         '\u{F817}' => include_str!("../../assets/icons/f_audio.svg"),
         '\u{F818}' => include_str!("../../assets/icons/f_app.svg"),
         '\u{F819}' => include_str!("../../assets/icons/f_other.svg"),
+        '\u{F81A}' => include_str!("../../assets/icons/a_image_f.svg"),
         _ => return None,
     })
 }
+pub const PICTURE: char = '\u{F81A}';
 pub const FOLDER: char = '\u{F807}';
 pub const IMAGE: char = '\u{F800}';
 pub const VIDEO: char = '\u{F804}';

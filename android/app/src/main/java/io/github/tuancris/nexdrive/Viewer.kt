@@ -133,7 +133,7 @@ fun Viewer(all: List<Item>, first: Int) {
                 IconBtn(R.drawable.i_arrow_left, t("Đóng", "Close"), tint = Color.White, on = close)
                 Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
                     Txt(i.name, color = Color.White, size = 15.sp, weight = FontWeight.SemiBold, lines = 1)
-                    Txt("${human(i.size)} · ${date(i.mtime)}", color = Color.White.copy(alpha = 0.65f), size = 12.sp, lines = 1)
+                    Txt("${human(i.size)} · ${stamp(i.created)}", color = Color.White.copy(alpha = 0.65f), size = 12.sp, lines = 1)
                 }
                 IconBtn(if (i.starred) R.drawable.i_star else R.drawable.i_star_regular, if (i.starred) t("Bỏ gắn sao", "Unstar") else t("Gắn sao", "Star"), tint = if (i.starred) Color(0xFFF6B73C) else Color.White, size = 22.dp) { Nex.send("star", "ids" to listOf(i.id), "on" to !i.starred) }
                 IconBtn(R.drawable.i_more_vertical_f, t("Tuỳ chọn", "Options"), tint = Color.White, size = 20.dp) { Ui.item = i; Ui.sheet = "item" }

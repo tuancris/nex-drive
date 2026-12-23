@@ -2,13 +2,9 @@ package io.github.tuancris.nexdrive
 
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS
-import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,21 +35,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -61,8 +51,6 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 private const val SITE = "https://github.com/tuancris/nex-drive"
 
@@ -130,7 +118,7 @@ fun Menu() = Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(re
         MenuRow(R.drawable.c_delete, t("Thùng rác", "Trash"), colored = true) { Nex.go(Place("trash")) }
     }
     Column(Modifier.panel()) {
-        if (Update.state == "found" || Update.state == "ready") MenuRow(R.drawable.i_arrow_sync_f, "${t("Có bản mới", "New version")} ${Update.version}", tint = th.accent) { Ui.page = "settings" }
+        if (Update.state == "found") MenuRow(R.drawable.i_arrow_sync_f, "${t("Có bản mới", "New version")} ${Update.version}", tint = th.accent) { Ui.page = "settings" }
         MenuRow(R.drawable.c_settings, t("Cài đặt", "Settings"), colored = true) { Ui.page = "settings" }
     }
 }
@@ -175,7 +163,7 @@ fun Settings() = Page(t("Cài đặt", "Settings")) {
 
     Head(t("Tự sao lưu", "Backup"))
     Column(Modifier.panel()) {
-        MenuRow(R.drawable.i_camera_f, t("Thư mục ảnh tự tải lên", "Photo folders that upload by themselves"), sub = if (Nex.backups.isEmpty()) t("Chưa chọn", "None yet") else Nex.backups.joinToString { it.path.substringAfterLast('/') }) { Ui.page = "backup" }
+        MenuRow(R.drawable.i_camera_f, t("Thư mục ảnh tự tải lên", "Photo folders that upload by themselves"), sub = if (Nex.backups.isEmpty()) t("Chưa chọn", "None yet") else Nex.backups.joinToString { Folders.label(it.path).substringAfterLast('/') }) { Ui.page = "backup" }
     }
 
     Head(t("Mã hoá đầu cuối", "End-to-end encryption"))
@@ -201,19 +189,17 @@ fun Settings() = Page(t("Cài đặt", "Settings")) {
 
     Head(t("Cập nhật", "Updates"))
     Column(Modifier.panel()) {
-        Toggle(R.drawable.i_arrow_sync_f, t("Tự tìm bản mới", "Look for new versions"), t("Tải từ GitHub, có kiểm tra chữ ký", "From GitHub, with a signature check"), Nex.updates) { Nex.send("set", "updates" to it) }
+        Toggle(R.drawable.i_arrow_sync_f, t("Tự tìm bản mới", "Look for new versions"), t("Xem trên GitHub, có kiểm tra chữ ký", "On GitHub, with a signature check"), Nex.updates) { Nex.send("set", "updates" to it) }
         val u = Update
         val (s, sub) = when (u.state) {
             "checking" -> t("Đang kiểm tra…", "Checking…") to null
             "latest" -> t("Kiểm tra lại", "Check again") to t("Bạn đang dùng bản mới nhất", "You have the latest version")
-            "found" -> "${t("Tải bản", "Download")} ${u.version}" to t("Có bản mới", "A new version is out")
-            "loading" -> "${t("Đang tải", "Downloading")} ${(u.progress * 100).toInt()}%" to null
-            "ready" -> "${t("Cài bản", "Install")} ${u.version}" to t("Đã tải xong", "Downloaded")
+            "found" -> "${t("Tải bản", "Download")} ${u.version}" to t("Tải bằng trình duyệt rồi mở file để cài đè, dữ liệu vẫn giữ nguyên", "Your browser downloads it. Open the file to install it over this one; nothing is lost.")
             "failed" -> t("Thử lại", "Try again") to t("Không kiểm tra được bản mới", "Could not check for updates")
             else -> t("Kiểm tra ngay", "Check now") to null
         }
-        MenuRow(R.drawable.i_arrow_download, s, tint = if (u.state == "found" || u.state == "ready") th.accent else th.text, sub = sub) {
-            when (u.state) { "found" -> u.load(c); "ready" -> u.install(c); "checking", "loading" -> {}; else -> u.check() }
+        MenuRow(R.drawable.i_arrow_download, s, tint = if (u.state == "found") th.accent else th.text, sub = sub) {
+            when (u.state) { "found" -> u.open(c); "checking" -> {}; else -> u.check() }
         }
     }
     Txt("NexDrive ${Nex.version}", Modifier.padding(top = 24.dp).fillMaxWidth(), color = th.sub, size = 13.sp, align = TextAlign.Center)
@@ -223,63 +209,39 @@ fun Settings() = Page(t("Cài đặt", "Settings")) {
 @Composable
 fun BackupPage() = Page(t("Tự sao lưu ảnh", "Photo backup")) {
     val c = LocalContext.current
-    val focused = LocalWindowInfo.current.isWindowFocused
-    var ok by remember { mutableStateOf(Folders.allowed()) }
-    var refused by remember { mutableStateOf(false) }
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { ok = Folders.allowed(); refused = !ok }
-    LaunchedEffect(focused) { ok = Folders.allowed() }
-    val dirs by produceState<List<Folders.Media>?>(null, ok) { if (ok) value = withContext(Dispatchers.IO) { runCatching { Folders.media(c) }.getOrDefault(emptyList()) } }
-    Txt(t("Chọn thư mục một lần. Ảnh và video mới trong đó sẽ tự tải lên, kể cả khi bạn đã đóng app.", "Choose folders once. New photos and videos in them upload by themselves, even when the app is closed."), Modifier.padding(4.dp), color = th.sub)
-    if (!ok) {
-        Column(Modifier.fillMaxWidth().padding(top = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { if (it != null) runCatching { Folders.watch(c, it) }.onFailure { e -> Nex.note(false, e.message ?: "") } }
+    Txt(t("Chọn thư mục một lần. Ảnh, video và file mới trong đó sẽ tự tải lên, kể cả khi bạn đã đóng app.", "Choose folders once. New photos, videos and files in them upload by themselves, even when the app is closed."), Modifier.padding(4.dp), color = th.sub)
+    if (Nex.backups.isEmpty()) {
+        Column(Modifier.fillMaxWidth().padding(top = 36.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Pic(R.drawable.c_image, 84.dp)
             Txt(
-                if (refused) t("NexDrive cần quyền xem tất cả ảnh. Mở Cài đặt › Quyền › Ảnh và video rồi chọn “Luôn cho phép tất cả”.", "NexDrive needs access to all photos. Open Settings › Permissions › Photos and videos and choose “Always allow all”.")
-                else t("NexDrive cần quyền xem ảnh và video để biết khi nào có ảnh mới.", "NexDrive needs access to your photos and videos to notice new ones."),
+                t("Ảnh chụp thường nằm trong DCIM › Camera. Ở màn hình tiếp theo, mở đúng thư mục rồi bấm “Dùng thư mục này”.", "Camera photos are usually in DCIM › Camera. On the next screen, open the folder and tap “Use this folder”."),
                 Modifier.padding(vertical = 20.dp), align = TextAlign.Center,
             )
-            Btn(if (refused) t("Mở Cài đặt", "Open settings") else t("Cho phép", "Allow")) {
-                if (refused) c.startActivity(Intent(ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", c.packageName, null))) else ask.launch(Folders.mediaPermissions)
-            }
+            Btn(t("Chọn thư mục", "Choose a folder"), icon = R.drawable.i_folder_add) { pick.launch(Folders.camera) }
         }
+        Txt(t("NexDrive chỉ đọc được những thư mục bạn chọn.", "NexDrive can only read the folders you choose."), Modifier.fillMaxWidth().padding(top = 20.dp), size = 13.sp, color = th.sub, align = TextAlign.Center)
         return@Page
     }
     Head(t("Cách tải", "How"))
     Column(Modifier.panel()) {
-        Toggle(R.drawable.i_send_f, t("Dùng cả dữ liệu di động", "Use mobile data too"), t("Tắt: chỉ tải khi có Wi-Fi", "Off: only upload on Wi-Fi"), Nex.mobileOn) { Nex.send("set", "mobile" to it); BackupJob.plan(Nex.backups.isNotEmpty(), true) }
-        if (Nex.backups.isNotEmpty()) MenuRow(R.drawable.i_arrow_clockwise, t("Quét ngay", "Scan now")) { Nex.send("backup_now"); Nex.note(true, t("Đang quét thư mục sao lưu", "Scanning backup folders")) }
+        Toggle(R.drawable.i_send_f, t("Dùng cả dữ liệu di động", "Use mobile data too"), t("Tắt: chỉ tải khi có Wi-Fi", "Off: only upload on Wi-Fi"), Nex.mobileOn) { Nex.send("set", "mobile" to it); BackupJob.plan(true, true) }
+        MenuRow(R.drawable.i_arrow_clockwise, t("Quét ngay", "Scan now")) { Nex.send("backup_now"); Nex.note(true, t("Đang quét thư mục sao lưu", "Scanning backup folders")) }
     }
-    Head(t("Thư mục trên máy", "Folders on this phone"))
-    val list = dirs
-    // A folder can be empty now and still be watched.
-    val known = list.orEmpty().map { it.path }.toSet()
+    Head(t("Thư mục đang sao lưu", "Backed up folders"))
     Column(Modifier.panel()) {
-        for (b in Nex.backups.filter { it.path !in known }) Toggle(R.drawable.i_folder, b.path.substringAfterLast('/'), b.path, true) { Nex.send("backup_del", "id" to b.id) }
-        if (list?.isEmpty() == true && Nex.backups.isEmpty()) Txt(t("Chưa có ảnh hay video nào trên máy.", "There are no photos or videos on this phone yet."), Modifier.padding(20.dp), color = th.sub)
-        list.orEmpty().forEach { m ->
-            val b = Nex.backups.find { it.path == m.path }
-            val set = {
-                if (b != null) Nex.send("backup_del", "id" to b.id) else Nex.send("backup_add", "path" to m.path, "name" to "${m.name} (${deviceName()})")
-            }
-            Row(Modifier.fillMaxWidth().clickable { set() }.padding(horizontal = 16.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                val cover by produceState<ImageBitmap?>(null, m.cover) { value = withContext(Dispatchers.IO) { runCatching { cover(m.cover) }.getOrNull() } }
-                Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(th.sel), Alignment.Center) {
-                    cover?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) } ?: Pic(R.drawable.c_image, 28.dp)
-                }
-                Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
-                    Txt(m.name, weight = FontWeight.SemiBold, lines = 1)
-                    Txt("${m.count} ${t("ảnh, video", if (m.count == 1) "item" else "items")}", size = 13.sp, color = th.sub)
-                }
-                Switch(b != null, { set() }, colors = SwitchDefaults.colors(checkedTrackColor = th.accent, checkedThumbColor = Color.White, uncheckedTrackColor = th.line, uncheckedThumbColor = th.sub, uncheckedBorderColor = th.line))
-            }
+        for (b in Nex.backups) {
+            val path = Folders.label(b.path)
+            val ok = remember(b.path) { Folders.readable(b.path) }
+            val sub = if (!ok) t("Không còn quyền đọc. Bỏ thư mục này rồi chọn lại.", "No longer readable. Remove it and choose it again.") else if (b.last > 0) "$path · ${t("quét lúc", "scanned")} ${stamp(b.last)}" else path
+            MenuRow(R.drawable.c_folder, path.substringAfterLast('/'), colored = true, sub = sub, end = {
+                IconBtn(R.drawable.i_dismiss, t("Ngừng sao lưu thư mục này", "Stop backing up"), Modifier.size(40.dp), th.sub, 18.dp) { Nex.send("backup_del", "id" to b.id) }
+            }) {}
         }
+        MenuRow(R.drawable.i_folder_add, t("Thêm thư mục", "Add folder"), tint = th.accent) { pick.launch(Folders.camera) }
     }
-    Txt(t("Tắt ở đây không xoá gì đã tải lên. Xoá ảnh trên máy cũng không xoá bản trong NexDrive.", "Turning a folder off deletes nothing. Deleting a photo from the phone does not delete it from NexDrive."), Modifier.padding(4.dp, 14.dp), size = 13.sp, color = th.sub)
+    Txt(t("Bỏ thư mục không xoá gì đã tải lên. Xoá ảnh trên máy cũng không xoá bản trong NexDrive.", "Removing a folder deletes nothing. Deleting a photo from the phone does not delete it from NexDrive."), Modifier.padding(4.dp, 14.dp), size = 13.sp, color = th.sub)
 }
-
-private fun cover(u: Uri): ImageBitmap =
-    if (Build.VERSION.SDK_INT >= 29) NexApp.it.contentResolver.loadThumbnail(u, Size(200, 200), null).asImageBitmap()
-    else Pictures.decode(u.toString(), 200, true).asImageBitmap()
 
 // ---- encryption ----
 

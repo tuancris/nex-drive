@@ -14,6 +14,9 @@ struct Dev {
     ev: std::sync::mpsc::Receiver<Event>,
 }
 fn dev(dir: &Path, r: &Arc<LocalRemote>) -> Dev {
+    dev_on(dir, r, Os { inbox: Some(dir.join("inbox")), ..Default::default() })
+}
+fn dev_on(dir: &Path, r: &Arc<LocalRemote>, os: Os) -> Dev {
     let (tx, ev) = std::sync::mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let hooks = Hooks {
@@ -23,7 +26,7 @@ fn dev(dir: &Path, r: &Arc<LocalRemote>) -> Dev {
         thumb: Box::new(|_| None),
         protect: |b| Some(b.to_vec()),
         unprotect: |b| Some(b.to_vec()),
-        os: Os { inbox: Some(dir.join("inbox")), ..Default::default() },
+        os,
     };
     let e = Engine::start(&tokio::runtime::Handle::current(), dir, r.clone(), hooks).unwrap();
     Dev { e, ev }
@@ -278,6 +281,95 @@ async fn backup_uploads_changes_once() {
     std::fs::File::options().write(true).open(&p).unwrap().set_modified(old + Duration::from_secs(9)).unwrap();
     a.e.send(Cmd::BackupNow);
     a.until("old copy trashed", |d| d.ls(View::Trash).len() == 1 && d.ls(View::Search("a.txt".into())).len() == 1).await;
+}
+
+/// Watched folders on Android are not paths: files have addresses, and the system lists them.
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_of_documents_uploads_changes_once() {
+    static DISK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    fn real(p: &Path) -> PathBuf {
+        match p.to_str().unwrap().strip_prefix("content://cam/tree/dcim/document/") {
+            Some(n) => DISK.get().unwrap().join(n),
+            None => p.into(),
+        }
+    }
+    fn stat(p: &Path) -> std::io::Result<(u64, i64)> {
+        let m = std::fs::metadata(real(p))?;
+        Ok((m.len(), m.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64))
+    }
+    fn tree(p: &Path) -> Option<Vec<(DocIn, i64)>> {
+        (p == Path::new("content://cam/tree/dcim")).then(|| {
+            let doc = |n: &str, dirs: Vec<String>| {
+                let path = format!("content://cam/tree/dcim/document/{n}");
+                let (size, at) = stat(Path::new(&path)).unwrap();
+                // This provider rounds times, so they never match those of the file.
+                (DocIn { path, name: n.into(), dirs, size }, at - 1)
+            };
+            vec![doc("a.jpg", vec![]), doc("b.jpg", vec!["Trip".into()])]
+        })
+    }
+    let (t, r) = kit(4000);
+    let disk = DISK.get_or_init(|| t.path().join("disk"));
+    let old = std::time::SystemTime::now() - Duration::from_secs(100);
+    let write = |n: &str, b: &[u8], at| {
+        std::fs::File::options().write(true).open(put(disk, n, b)).unwrap().set_modified(at).unwrap();
+    };
+    write("a.jpg", b"first", old);
+    write("b.jpg", b"second", old);
+    let os = Os { open: |p| std::fs::File::open(real(p)), stat, tree, ..Default::default() };
+    let a = dev_on(&t.path().join("a"), &r, os);
+    let root = PathBuf::from("content://cam/tree/dcim");
+    a.e.send(Cmd::BackupAs { path: root, name: "Camera (Phone)".into() });
+    a.until("backed up", |d| d.ls(View::Photos).len() == 2).await;
+    a.idle().await;
+    let trip = a.ls(View::Search("trip".into()));
+    assert_eq!(a.ls(View::Folder(trip[0].id.clone()))[0].name, "b.jpg");
+    let n = r.parts_sent.load(Ordering::Relaxed);
+    a.e.send(Cmd::BackupNow);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(r.parts_sent.load(Ordering::Relaxed), n);
+    write("a.jpg", b"edited", old + Duration::from_secs(9));
+    a.e.send(Cmd::BackupNow);
+    a.until("old copy trashed", |d| d.ls(View::Trash).len() == 1 && d.ls(View::Photos).len() == 2).await;
+}
+
+/// The viewer and the clipboard may want the same file at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_download_answers_everyone() {
+    let (t, r) = kit(4000);
+    let a = dev(&t.path().join("a"), &r);
+    a.e.send(Cmd::Upload { paths: vec![put(t.path(), "p.jpg", &data(3 * MB, 5))], parent: String::new() });
+    a.until("uploaded", |d| d.root().len() == 1).await;
+    a.idle().await;
+    let id = a.id("p.jpg");
+    r.delay_ms.store(150, Ordering::Relaxed);
+    a.e.send(Cmd::Fetch { id: id.clone(), purpose: Purpose::Preview });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    a.e.send(Cmd::Fetch { id, purpose: Purpose::Copy });
+    let (mut preview, mut copy) = (false, false);
+    while !(preview && copy) {
+        let Event::Ready { purpose, path, .. } = a.event(|e| matches!(e, Event::Ready { .. })).await else { panic!() };
+        assert_eq!(path.unwrap().file_name().unwrap(), "p.jpg");
+        preview |= purpose == Purpose::Preview;
+        copy |= purpose == Purpose::Copy;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn newest_first_and_transfer_times() {
+    let (t, r) = kit(4000);
+    let a = dev(&t.path().join("a"), &r);
+    for n in ["z.txt", "a.txt"] {
+        a.e.send(Cmd::Upload { paths: vec![put(t.path(), n, n.as_bytes())], parent: String::new() });
+        a.until("uploaded", |d| d.root().contains(&n.to_string())).await;
+        a.idle().await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    let v = a.e.inner.store.list(&View::Folder(String::new()), SortBy::Date, true).unwrap();
+    assert_eq!(v.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["a.txt", "z.txt"]);
+    let l = a.e.inner.store.transfers().unwrap();
+    assert_eq!(l.rows[0].name, "a.txt");
+    assert!(l.rows[0].at > l.rows[1].at && now() - l.rows[1].at < 30);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -406,6 +406,69 @@ pub fn copy(s: &str) {
         let _ = CloseClipboard();
     }
 }
+unsafe fn put(format: u16, parts: &[&[u8]]) -> bool {
+    unsafe {
+        let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, parts.iter().map(|p| p.len()).sum()) else { return false };
+        let mut at = GlobalLock(m) as *mut u8;
+        for p in parts {
+            std::ptr::copy_nonoverlapping(p.as_ptr(), at, p.len());
+            at = at.add(p.len());
+        }
+        let _ = GlobalUnlock(m);
+        // The clipboard owns the memory only if this worked.
+        let ok = SetClipboardData(format as u32, Some(HANDLE(m.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(m));
+        }
+        ok
+    }
+}
+/// Another program may be reading the clipboard for a moment.
+fn clipboard(f: impl FnOnce() -> bool) -> bool {
+    unsafe {
+        if !(0..10).any(|_| OpenClipboard(None).is_ok() || { std::thread::sleep(std::time::Duration::from_millis(20)); false }) {
+            return false;
+        }
+        let ok = EmptyClipboard().is_ok() && f();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+/// The same as copying files in Explorer.
+pub fn copy_files(files: &[PathBuf]) -> bool {
+    let names: Vec<u8> = files
+        .iter()
+        .filter_map(|p| std::path::absolute(p).ok())
+        .flat_map(|p| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>())
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    // DROPFILES: offset of the names, a point, two flags; the last one says the names are UTF-16.
+    let head: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+    clipboard(|| unsafe { put(CF_HDROP.0, &[&head, &names]) })
+}
+/// The pixels, for programs that insert pictures but do not take files. Transparent parts become white.
+pub fn copy_picture(p: &crate::gfx::Pixels) -> bool {
+    let head = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: p.w as i32,
+        biHeight: p.h as i32,
+        biPlanes: 1,
+        biBitCount: 32,
+        ..Default::default()
+    };
+    // Premultiplied colors, stored from the bottom row up.
+    let row = p.w as usize * 4;
+    let mut px = Vec::with_capacity(p.data.len());
+    for line in p.data.chunks_exact(row).rev() {
+        for c in line.chunks_exact(4) {
+            let white = 255 - c[3];
+            px.extend([c[0].saturating_add(white), c[1].saturating_add(white), c[2].saturating_add(white), 255]);
+        }
+    }
+    let head = unsafe { std::slice::from_raw_parts(&head as *const _ as *const u8, size_of::<BITMAPINFOHEADER>()) };
+    clipboard(|| unsafe { put(CF_DIB.0, &[head, &px]) })
+}
 pub fn paste() -> Option<String> {
     unsafe {
         OpenClipboard(None).ok()?;

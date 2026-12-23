@@ -41,7 +41,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
@@ -113,6 +119,8 @@ fun HomeScreen() {
         }
     }
     val snack = remember { SnackbarHostState() }
+    // Height of the bars at the bottom; messages stay above them.
+    var bottom by remember { mutableIntStateOf(0) }
     LaunchedEffect(Nex.notes.size) {
         val n = Nex.notes.firstOrNull() ?: return@LaunchedEffect
         val r = snack.showSnackbar(n.text, n.action, duration = if (n.action != null || !n.ok) SnackbarDuration.Long else SnackbarDuration.Short)
@@ -131,8 +139,10 @@ fun HomeScreen() {
                     else -> Menu()
                 }
             }
-            AnimatedVisibility(Nex.now.busy, enter = expandVertically(), exit = shrinkVertically()) { MiniBar() }
-            if (Nex.sel.isEmpty()) Tabs() else Actions()
+            Column(Modifier.onSizeChanged { bottom = it.height }) {
+                AnimatedVisibility(Nex.now.busy, enter = expandVertically(), exit = shrinkVertically()) { MiniBar() }
+                if (Nex.sel.isEmpty()) Tabs() else Actions()
+            }
         }
         if (Nex.locked) Unlock()
         else if (Lock.create) {
@@ -142,7 +152,7 @@ fun HomeScreen() {
         Ui.search?.let { Search(it) }
         Ui.page?.let { if (it == "settings") Settings() else BackupPage() }
         Ui.viewer?.let { (v, i) -> Viewer(v, i) }
-        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 72.dp))
+        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).padding(bottom = with(LocalDensity.current) { bottom.toDp() })) { Message(it) }
     }
     when (Ui.sheet) {
         "add" -> AddSheet({ pick.launch(it) }, { tree.launch(null) })
@@ -154,6 +164,21 @@ fun HomeScreen() {
         "album" -> AlbumSheet()
     }
     Ui.dialog?.let { Dialogs(it) }
+}
+
+/** A short message in the colors of the app. */
+@Composable
+private fun Message(d: SnackbarData) {
+    val s = RoundedCornerShape(16.dp)
+    val ok = Nex.notes.firstOrNull()?.ok != false
+    Row(
+        Modifier.padding(horizontal = 16.dp, vertical = 10.dp).fillMaxWidth().shadow(10.dp, s).clip(s).background(th.card).border(1.dp, th.line, s).heightIn(min = 50.dp).padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Ico(if (ok) R.drawable.i_checkmark_circle_f else R.drawable.i_warning_f, tint = if (ok) th.ok else th.danger, size = 22.dp)
+        Txt(d.visuals.message, Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 4.dp), size = 14.sp, weight = FontWeight.Medium, lines = 4)
+        d.visuals.actionLabel?.let { Link(it) { d.performAction() } }
+    }
 }
 
 // ---- bottom ----
@@ -448,11 +473,7 @@ private fun Listing(p: Place, items: List<Item>) {
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(if (list) 0.dp else 12.dp),
     ) {
         if (root) item("chips", { GridItemSpan(maxLineSpan) }) {
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = if (list) 16.dp else 0.dp).padding(bottom = 4.dp), Arrangement.spacedBy(8.dp)) {
-                Chip(R.drawable.c_history, t("Gần đây", "Recent"), "recent")
-                Chip(R.drawable.c_star, t("Gắn sao", "Starred"), "starred")
-                Chip(R.drawable.c_delete, t("Thùng rác", "Trash"), "trash")
-            }
+            Chips(Modifier.padding(horizontal = if (list) 16.dp else 0.dp).padding(bottom = 4.dp))
         }
         if (list) items(items, { it.id }, contentType = { "row" }) { Line(it, items) }
         else {
@@ -464,12 +485,23 @@ private fun Listing(p: Place, items: List<Item>) {
     }
 }
 
+/** Three equal shortcuts across the screen, so none is cut off or wrapped. */
 @Composable
-private fun Chip(icon: Int, label: String, view: String) {
-    val s = RoundedCornerShape(20.dp)
-    Row(Modifier.clip(s).border(1.dp, th.line, s).clickable { Nex.go(Place(view)) }.padding(start = 12.dp, end = 16.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun Chips(modifier: Modifier) = Row(modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
+    Chip(R.drawable.c_history, t("Gần đây", "Recent"), "recent")
+    Chip(R.drawable.c_star, t("Gắn sao", "Starred"), "starred")
+    Chip(R.drawable.c_delete, t("Thùng rác", "Trash"), "trash")
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.Chip(icon: Int, label: String, view: String) {
+    val s = RoundedCornerShape(14.dp)
+    Row(
+        Modifier.weight(1f).clip(s).background(th.card).border(1.dp, th.line, s).clickable { Nex.go(Place(view)) }.heightIn(min = 42.dp).padding(horizontal = 6.dp),
+        Arrangement.Center, Alignment.CenterVertically,
+    ) {
         Pic(icon, 18.dp)
-        Txt(label, Modifier.padding(start = 8.dp), size = 14.sp, weight = FontWeight.Medium)
+        Txt(label, Modifier.padding(start = 6.dp), size = 13.5.sp, weight = FontWeight.Medium, lines = 1)
     }
 }
 
@@ -505,7 +537,8 @@ private fun Card(i: Item, all: List<Item>) {
         Row(Modifier.padding(start = 12.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Txt(i.name, size = 14.sp, weight = FontWeight.SemiBold, lines = 1)
-                Txt("${human(i.size)} · ${date(i.mtime)}", size = 12.sp, color = th.sub, lines = 1)
+                Txt(human(i.size), size = 12.sp, color = th.sub, lines = 1)
+                Txt(stamp(i.created), size = 12.sp, color = th.sub, lines = 1)
             }
             More(i)
         }
@@ -522,7 +555,7 @@ private fun Line(i: Item, all: List<Item>) {
                 Txt(i.name, Modifier.weight(1f, false), weight = FontWeight.Medium, lines = 1)
                 if (i.starred) Ico(R.drawable.i_star, Modifier.padding(start = 6.dp), Color(0xFFF6B73C), 14.dp)
             }
-            Txt(if (i.folder) date(i.mtime) else "${human(i.size)} · ${date(i.mtime)}", size = 12.5.sp, color = th.sub, lines = 1)
+            Txt(if (i.folder) stamp(i.created) else "${human(i.size)} · ${stamp(i.created)}", size = 12.5.sp, color = th.sub, lines = 1)
         }
         if (Nex.sel.isEmpty()) More(i) else Check(on, Modifier.padding(end = 14.dp))
     }
@@ -542,11 +575,7 @@ private fun Empty(p: Place) {
     // Scrollable, so that pulling down to sync works here too.
     LazyVerticalGrid(GridCells.Fixed(1), Modifier.fillMaxSize()) {
         if (p.view == "folder" && p.arg.isEmpty() && Nex.tab == "files") item {
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), Arrangement.spacedBy(8.dp)) {
-                Chip(R.drawable.c_history, t("Gần đây", "Recent"), "recent")
-                Chip(R.drawable.c_star, t("Gắn sao", "Starred"), "starred")
-                Chip(R.drawable.c_delete, t("Thùng rác", "Trash"), "trash")
-            }
+            Chips(Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
         }
         item {
             Column(Modifier.fillMaxWidth().padding(horizontal = 40.dp, vertical = 72.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -597,7 +626,7 @@ private fun Search(p: Place) {
                             Box(Modifier.size(46.dp).clip(RoundedCornerShape(11.dp)).background(catColors[i.cat].copy(alpha = 0.1f))) { Art(i, 28.dp) }
                             Column(Modifier.weight(1f).padding(start = 14.dp)) {
                                 Txt(i.name, weight = FontWeight.Medium, lines = 1)
-                                Txt(if (i.folder) t("Thư mục", "Folder") else "${human(i.size)} · ${date(i.mtime)}", size = 12.5.sp, color = th.sub, lines = 1)
+                                Txt(if (i.folder) t("Thư mục", "Folder") else "${human(i.size)} · ${stamp(i.created)}", size = 12.5.sp, color = th.sub, lines = 1)
                             }
                             More(i)
                         }

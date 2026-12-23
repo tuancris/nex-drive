@@ -305,6 +305,11 @@ pub fn run(engine: Arc<Engine>, ids: Vec<Id>) -> Result<()> {
     unsafe { DoDragDrop(&data, &src, DROPEFFECT_COPY, &mut eff) }.ok()
 }
 
+/// The same files on the clipboard, for pasting into Explorer.
+pub fn copy(engine: Arc<Engine>, ids: Vec<Id>) -> Result<()> {
+    unsafe { OleSetClipboard(&object(engine, ids)?) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

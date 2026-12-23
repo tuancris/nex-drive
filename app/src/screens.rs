@@ -259,13 +259,13 @@ impl Ui {
         }
         self.g.fill(r(0.0, 0.0, self.w, 52.0), C(0x07090D, 0.75));
         self.icon_btn(r(12.0, 9.0, 34.0, 34.0), '\u{E72B}', t("Đóng (Esc)", "Close (Esc)"), Act::ViewerClose, WHITE);
-        self.g.text(&it.name, r(58.0, 7.0, self.w - 420.0, 20.0), 14.0, Wt::Semi, Al::L, WHITE);
-        self.say(r(58.0, 7.0, self.w - 420.0, 37.0), &it.name);
-        let mut s = format!("{} · {}", human(it.size), date(it.mtime));
+        self.g.text(&it.name, r(58.0, 7.0, self.w - 460.0, 20.0), 14.0, Wt::Semi, Al::L, WHITE);
+        self.say(r(58.0, 7.0, self.w - 460.0, 37.0), &it.name);
+        let mut s = format!("{} · {}", human(it.size), stamp(it.created));
         if !note.is_empty() {
             s += &format!(" · {note}");
         }
-        self.g.text(&s, r(58.0, 27.0, self.w - 420.0, 17.0), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 0.65));
+        self.g.text(&s, r(58.0, 27.0, self.w - 460.0, 17.0), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 0.65));
         let star = if it.starred {
             ('\u{E735}', t("Bỏ gắn sao", "Unstar"), Act::Star(false))
         } else {
@@ -276,6 +276,7 @@ impl Ui {
             ('\u{E93C}', t("Thêm vào bộ sưu tập", "Add to collection"), Act::AlbumAsk),
             star,
             ('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)),
+            ('\u{E8C8}', t("Sao chép (Ctrl+C)", "Copy (Ctrl+C)"), Act::Copy(false)),
             ('\u{E8E5}', t("Mở bằng app khác", "Open with another app"), Act::ViewerOpen),
         ]
         .into_iter()
@@ -291,7 +292,7 @@ impl Ui {
             .into_iter()
             .enumerate()
             {
-                self.icon_btn(r(self.w - 268.0 - i as f32 * 40.0, 9.0, 34.0, 34.0), g, s, a, WHITE);
+                self.icon_btn(r(self.w - 308.0 - i as f32 * 40.0, 9.0, 34.0, 34.0), g, s, a, WHITE);
             }
         }
         let y = self.h / 2.0 - 24.0;
@@ -435,8 +436,8 @@ impl Ui {
                     (t("Tên", "Name"), it.name.clone()),
                     (t("Nằm trong", "Location"), path.clone()),
                     (t("Dung lượng", "Size"), if it.is_folder() { "—".into() } else { format!("{} ({} byte)", human(it.size), it.size) }),
-                    (t("Ngày sửa", "Modified"), date(it.mtime)),
-                    (t("Ngày thêm", "Added"), date(it.created)),
+                    (t("Ngày sửa", "Modified"), stamp(it.mtime)),
+                    (t("Ngày thêm", "Added"), stamp(it.created)),
                     (t("Mã hoá", "Encrypted"), if it.enc { t("Có", "Yes") } else { t("Không", "No") }.into()),
                 ];
                 for (i, (k, v)) in rows.iter().enumerate() {

@@ -27,7 +27,7 @@ class Item(
 }
 class Album(val id: String, val name: String, val count: Int)
 class Backup(val id: Long, val path: String, val last: Long)
-class Transfer(val id: Long, val up: Boolean, val name: String, val size: Long, val done: Long, val speed: Long, val state: Int, val error: String)
+class Transfer(val id: Long, val up: Boolean, val name: String, val size: Long, val done: Long, val speed: Long, val state: Int, val error: String, val at: Long)
 class Transfers(
     val active: Int = 0, val queued: Int = 0, val paused: Int = 0, val failed: Int = 0, val done: Int = 0, val flood: Long = 0,
     val rows: List<Transfer> = emptyList(),
@@ -112,12 +112,13 @@ object Nex {
     var tab by mutableStateOf("files")
     val place: Place? get() = stacks[tab]!!.lastOrNull()
     val sel = mutableStateListOf<String>()
-    var sort by mutableIntStateOf(0)
-    var desc by mutableStateOf(false)
+    /** 0 name, 1 upload time, 2 size, 3 type, 4 modification time. */
+    var sort by mutableIntStateOf(1)
+    var desc by mutableStateOf(true)
     private var seq = 0L
     private val waiting = HashMap<Long, Place>()
-    /** Accounts with watched folders, as far as they have reported. */
-    private val watched = HashMap<Long, Boolean>()
+    /** Watched folders of each account, as far as they have reported. */
+    private val watched = HashMap<Long, List<String>>()
 
     val now: Transfers get() = transfers[current] ?: Transfers()
     val busy get() = transfers.values.any { it.busy }
@@ -125,8 +126,8 @@ object Nex {
     fun start(c: Context) {
         prefs = c.getSharedPreferences("nexdrive", Context.MODE_PRIVATE)
         root = File(c.filesDir, "nexdrive")
-        sort = prefs.getInt("sort", 0)
-        desc = prefs.getBoolean("desc", false)
+        sort = prefs.getInt("sort", 1)
+        desc = prefs.getBoolean("desc", true)
         Native.start(root.path, "NexDrive (${deviceName()})", systemEnglish())
     }
 
@@ -256,7 +257,7 @@ object Nex {
             "side" -> ({ side(who, o) })
             "transfers" -> {
                 val rows = o.getJSONArray("rows").map {
-                    Transfer(it.getLong(0), it.getBoolean(1), it.getString(2), it.getLong(3), it.getLong(4), it.getLong(5), it.getInt(6), it.getString(7))
+                    Transfer(it.getLong(0), it.getBoolean(1), it.getString(2), it.getLong(3), it.getLong(4), it.getLong(5), it.getInt(6), it.getString(7), it.getLong(8))
                 }
                 val v = Transfers(o.getInt("active"), o.getInt("queued"), o.getInt("paused"), o.getInt("failed"), o.getInt("done"), o.getLong("flood"), rows);
                 {
@@ -350,8 +351,8 @@ object Nex {
 
     private fun side(who: Long, o: JSONObject) {
         val b = o.getJSONArray("backups").map { Backup(it.getLong(0), it.getString(1), it.getLong(2)) }
-        watched[who] = b.isNotEmpty()
-        BackupJob.plan(watched.values.any { it }, watched.size >= accounts.size)
+        watched[who] = b.map { it.path }
+        BackupJob.plan(watched.values.any { it.isNotEmpty() }, watched.size >= accounts.size)
         if (who != current) return
         backups = b
         albums = o.getJSONArray("albums").map { Album(it.getString(0), it.getString(1), it.getInt(2)) }
@@ -364,7 +365,7 @@ object Nex {
     private fun idle(v: Transfers) {
         if (v.failed > 0) note(false, "${v.failed} ${t("file lỗi, mở Truyền file để thử lại", "failed, open Transfers to retry")}")
         else if (v.done > 0) note(true, t("Đã truyền xong mọi file", "All transfers finished"))
-        if (transfers.values.all { it.active + it.queued + it.paused + it.failed == 0 }) Folders.release()
+        if (transfers.values.all { it.active + it.queued + it.paused + it.failed == 0 } && watched.size >= accounts.size) Folders.release(watched.values.flatten().toSet())
     }
 
     // ---- lifecycle ----

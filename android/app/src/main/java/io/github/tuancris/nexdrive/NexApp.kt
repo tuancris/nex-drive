@@ -38,7 +38,7 @@ object Net {
     private var last: Network? = null
 
     /** Watched folders wait for Wi-Fi unless mobile data is allowed. */
-    fun mayBackup() = Folders.allowed() && (Nex.mobile || cm?.isActiveNetworkMetered == false)
+    fun mayBackup() = Nex.mobile || cm?.isActiveNetworkMetered == false
 
     fun watch(c: Context) {
         cm = c.getSystemService(ConnectivityManager::class.java)
