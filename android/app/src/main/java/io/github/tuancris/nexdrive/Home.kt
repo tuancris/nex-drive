@@ -6,9 +6,14 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,6 +31,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -41,34 +47,31 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.material3.SnackbarData
-import androidx.compose.material3.SnackbarDuration
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -77,8 +80,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import java.util.Calendar
+import kotlinx.coroutines.delay
 
 /** What is open on top of the lists. */
 object Ui {
@@ -118,14 +121,14 @@ fun HomeScreen() {
             Folders.upload(c, v, "", false)
         }
     }
-    val snack = remember { SnackbarHostState() }
     // Height of the bars at the bottom; messages stay above them.
     var bottom by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Nex.notes.size) {
-        val n = Nex.notes.firstOrNull() ?: return@LaunchedEffect
-        val r = snack.showSnackbar(n.text, n.action, duration = if (n.action != null || !n.ok) SnackbarDuration.Long else SnackbarDuration.Short)
-        if (r == SnackbarResult.ActionPerformed) n.run()
-        Nex.notes.remove(n)
+    // Three seconds for every message, unless the phone's accessibility settings ask for more.
+    val access = LocalAccessibilityManager.current
+    LaunchedEffect(Nex.note) {
+        val n = Nex.note ?: return@LaunchedEffect
+        delay(access?.calculateRecommendedTimeoutMillis(3000, containsIcons = true, containsText = true, containsControls = n.action != null) ?: 3000)
+        Nex.close(n)
     }
     BackHandler { if (!Nex.back()) (c as Activity).moveTaskToBack(true) }
 
@@ -152,7 +155,10 @@ fun HomeScreen() {
         Ui.search?.let { Search(it) }
         Ui.page?.let { if (it == "settings") Settings() else BackupPage() }
         Ui.viewer?.let { (v, i) -> Viewer(v, i) }
-        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).padding(bottom = with(LocalDensity.current) { bottom.toDp() })) { Message(it) }
+        AnimatedContent(
+            Nex.note, Modifier.align(Alignment.BottomCenter).padding(bottom = with(LocalDensity.current) { bottom.toDp() }),
+            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(150)) }, label = "message",
+        ) { if (it != null) Message(it) else Box(Modifier.fillMaxWidth()) }
     }
     when (Ui.sheet) {
         "add" -> AddSheet({ pick.launch(it) }, { tree.launch(null) })
@@ -168,17 +174,17 @@ fun HomeScreen() {
 
 /** A short message in the colors of the app. */
 @Composable
-private fun Message(d: SnackbarData) {
+private fun Message(n: Note) {
     val s = RoundedCornerShape(16.dp)
-    // Kept for as long as the message is on screen: its note is gone before it has faded out.
-    val ok = remember(d) { Nex.notes.firstOrNull()?.ok != false }
     Row(
-        Modifier.padding(horizontal = 16.dp, vertical = 10.dp).fillMaxWidth().shadow(10.dp, s).clip(s).background(th.card).border(1.dp, th.line, s).heightIn(min = 50.dp).padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        Modifier.padding(horizontal = 16.dp, vertical = 10.dp).fillMaxWidth().shadow(10.dp, s).clip(s).background(th.card).border(1.dp, th.line, s).heightIn(min = 50.dp).padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Ico(if (ok) R.drawable.i_checkmark_circle_f else R.drawable.i_warning_f, tint = if (ok) th.ok else th.danger, size = 22.dp)
-        Txt(d.visuals.message, Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 4.dp), size = 14.sp, weight = FontWeight.Medium, lines = 4)
-        d.visuals.actionLabel?.let { Link(it) { d.performAction() } }
+        Ico(if (n.ok) R.drawable.i_checkmark_circle_f else R.drawable.i_warning_f, tint = if (n.ok) th.ok else th.danger, size = 22.dp)
+        Txt(n.text, Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 4.dp), size = 14.sp, weight = FontWeight.Medium, lines = 4)
+        // Only once: the button can still be touched while the message fades out.
+        n.action?.let { Link(it) { if (Nex.note === n) { Nex.close(n); n.run() } } }
     }
 }
 
@@ -240,7 +246,7 @@ private fun Actions() {
     val ids = Nex.sel.toList()
     Row(Modifier.fillMaxWidth().background(if (th.dark) th.side else th.bg).navigationBarsPadding().height(64.dp), Arrangement.SpaceEvenly, Alignment.CenterVertically) {
         if (trash) {
-            Act(R.drawable.i_arrow_undo, t("Khôi phục", "Restore")) { Nex.send("trash", "ids" to ids, "on" to false); Nex.sel.clear() }
+            Act(R.drawable.i_arrow_undo, t("Khôi phục", "Restore")) { Nex.restore(ids) }
             Act(R.drawable.i_delete, t("Xoá vĩnh viễn", "Delete forever"), th.danger) { askPurge(ids) }
         } else {
             val save = saver()

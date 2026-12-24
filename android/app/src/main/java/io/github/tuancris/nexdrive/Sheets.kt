@@ -111,7 +111,7 @@ fun ItemSheet(i: Item) = Sheet(::close, true) {
     }
     val one = listOf(i.id)
     if (i.trashed > 0) {
-        MenuRow(R.drawable.i_arrow_undo, t("Khôi phục", "Restore")) { close(); Nex.send("trash", "ids" to one, "on" to false) }
+        MenuRow(R.drawable.i_arrow_undo, t("Khôi phục", "Restore")) { close(); Nex.restore(one) }
         MenuRow(R.drawable.i_delete, t("Xoá vĩnh viễn", "Delete forever"), tint = th.danger) { close(); askPurge(one) }
         return@Sheet
     }

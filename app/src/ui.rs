@@ -568,9 +568,8 @@ impl Ui {
         self.send(Cmd::Do(o))
     }
     pub fn toast(&mut self, ok: bool, text: &str, act: Option<(String, Act)>) {
-        let secs = if act.is_some() { 8 } else { 4 };
         self.toasts.retain(|x| x.text != text);
-        self.toasts.push(Toast { ok, text: text.into(), until: Instant::now() + Duration::from_secs(secs), act });
+        self.toasts.push(Toast { ok, text: text.into(), until: Instant::now() + Duration::from_secs(3), act });
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
         }

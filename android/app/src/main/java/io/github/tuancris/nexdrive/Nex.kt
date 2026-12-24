@@ -98,7 +98,10 @@ object Nex {
     var syncError by mutableStateOf<String?>(null)
     var folders by mutableStateOf<List<Item>>(emptyList())
     val transfers = mutableStateMapOf<Long, Transfers>()
-    val notes = mutableStateListOf<Note>()
+    /** The message on screen, and a plain one that waits for it. */
+    var note by mutableStateOf<Note?>(null)
+        private set
+    private var next: Note? = null
     val fetches = mutableStateMapOf<String, Fetch>()
     val streams = mutableStateMapOf<String, String>()
 
@@ -191,6 +194,8 @@ object Nex {
         files = 0; bytes = 0
         encrypted = false; locked = false; wrongKey = false; syncError = null; syncing = false
         fetches.clear(); streams.clear()
+        // An Undo button belongs to the account it was made in.
+        if (note?.action != null) { note = next; next = null }
         Thumbs.clear()
     }
 
@@ -200,15 +205,35 @@ object Nex {
     fun picked(): List<Item> = place?.items.orEmpty().filter { it.id in sel }
 
     fun note(ok: Boolean, text: String, action: String? = null, run: () -> Unit = {}) {
-        while (notes.size > 2) notes.removeAt(0)
-        notes.add(Note(ok, text, action, run))
+        val n = Note(ok, text, action, run)
+        val now = note
+        // Good news does not push away an error or an Undo button. Anything else replaces what is there.
+        if (now != null && ok && action == null && (!now.ok || now.action != null)) next = n
+        else { note = n; next = null }
+    }
+    /** Takes `n` off the screen. */
+    fun close(n: Note) {
+        if (note === n) { note = next; next = null }
     }
 
     fun trash(ids: List<String>) {
+        val gone = ids.toSet()
+        val from = place
+        val before = from?.items
+        // The screen changes at once. The core reports back a moment later and has the last word.
+        if (from != null && from.view != "trash") from.items = before?.filter { it.id !in gone }
         send("trash", "ids" to ids, "on" to true)
         note(true, "${t("Đã chuyển", "Moved")} ${ids.size} ${t("mục vào thùng rác", if (ids.size == 1) "item to trash" else "items to trash")}", t("Hoàn tác", "Undo")) {
-            send("trash", "ids" to ids, "on" to false)
+            if (from != null && from.view != "trash") from.items = before
+            restore(ids)
         }
+        sel.clear()
+    }
+
+    fun restore(ids: List<String>) {
+        val back = ids.toSet()
+        place?.takeIf { it.view == "trash" }?.let { p -> p.items = p.items?.filter { it.id !in back } }
+        send("trash", "ids" to ids, "on" to false)
         sel.clear()
     }
 
