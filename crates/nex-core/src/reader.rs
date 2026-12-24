@@ -88,7 +88,7 @@ impl Reader {
 
     fn fetch(&self, i: u64) -> (u64, JoinHandle<Result<Vec<u8>>>) {
         let (me, f) = (self.me.clone(), self.f.clone());
-        (i, self.rt.spawn(async move { me.read_chunk(&f, i).await }))
+        (i, self.rt.spawn(async move { me.read_chunk(&f, i, crate::engine::Kind::View).await }))
     }
     fn drop_queue(&mut self) {
         for (_, h) in self.queue.drain(..) {

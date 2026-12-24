@@ -204,7 +204,7 @@ fun TransfersSheet() = Sheet(::close, true) {
     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         val left = v.active + v.queued
         val s = when {
-            v.flood > 0 && v.busy -> "${t("Telegram bắt chờ", "Telegram asked to wait")} ${v.flood}s"
+            v.flood > 0 && v.busy -> rest(v.flood)
             v.busy -> "${t("Đang truyền", "Transferring")} $left · ${human(v.rows.sumOf { it.speed })}/s"
             v.failed > 0 -> "${v.failed} ${t("file lỗi", "failed")}"
             v.paused > 0 -> "${v.paused} ${t("đang tạm dừng", "paused")}"
@@ -296,7 +296,7 @@ fun Dialogs(d: Dialog) {
         }
         is Dialog.Send -> {
             val c = LocalContext.current
-            val f = remember(d) { Nex.fetch(d.i.id) }
+            val f = remember(d) { Nex.view(d.i.id, true) }
             LaunchedEffect(f.path) { f.path?.let { shut(); hand(c, d.i, it, d.share) } }
             LaunchedEffect(f.error) { f.error?.let { shut(); Nex.note(false, it) } }
             AlertDialog(shut, { Link(t("Huỷ", "Cancel"), color = th.sub, on = shut) }, containerColor = th.card, shape = RoundedCornerShape(24.dp),

@@ -5,6 +5,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Security::Cryptography::*;
+use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::*;
 use windows::core::*;
@@ -48,6 +49,45 @@ pub fn thumbnail(p: &Path) -> Option<Vec<u8>> {
             let fr = fr.unwrap();
             fr.Initialize(bag.as_ref())?;
             fr.SetSize(w, h)?;
+            let mut fmt = GUID_WICPixelFormat24bppBGR;
+            fr.SetPixelFormat(&mut fmt)?;
+            fr.WriteSource(&conv, std::ptr::null())?;
+            fr.Commit()?;
+            enc.Commit()?;
+            let mut end = 0;
+            mem.Seek(0, STREAM_SEEK_CUR, Some(&mut end))?;
+            mem.Seek(0, STREAM_SEEK_SET, None)?;
+            let mut v = vec![0u8; end as usize];
+            let mut n = 0;
+            mem.Read(v.as_mut_ptr() as _, v.len() as u32, Some(&mut n)).ok()?;
+            v.truncate(n as usize);
+            Ok(v)
+        }
+    };
+    run().ok().filter(|v| !v.is_empty())
+}
+
+/// JPEG of a picture that fills a screen: upright, long side of at most 1600px.
+pub fn preview(p: &Path) -> Option<Vec<u8>> {
+    let px = decode(p, 1600)?;
+    let run = || -> Result<Vec<u8>> {
+        unsafe {
+            let f = wic()?;
+            let bmp = f.CreateBitmapFromMemory(px.w, px.h, &GUID_WICPixelFormat32bppPBGRA, px.w * 4, &px.data)?;
+            let conv = f.CreateFormatConverter()?;
+            conv.Initialize(&bmp, &GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            let mem = SHCreateMemStream(None).ok_or_else(Error::from_thread)?;
+            let enc = f.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+            enc.Initialize(&mem, WICBitmapEncoderNoCache)?;
+            let (mut fr, mut bag) = (None, None);
+            enc.CreateNewFrame(&mut fr, &mut bag)?;
+            let fr = fr.unwrap();
+            if let Some(b) = &bag {
+                let name = PROPBAG2 { pstrName: PWSTR(w!("ImageQuality").0 as *mut u16), ..Default::default() };
+                b.Write(1, &name, &windows::Win32::System::Variant::VARIANT::from(0.8f32))?;
+            }
+            fr.Initialize(bag.as_ref())?;
+            fr.SetSize(px.w, px.h)?;
             let mut fmt = GUID_WICPixelFormat24bppBGR;
             fr.SetPixelFormat(&mut fmt)?;
             fr.WriteSource(&conv, std::ptr::null())?;
@@ -175,6 +215,10 @@ mod thumb_tests {
         std::fs::write(&out, jpg).unwrap();
         let p = super::decode(&out, 100).expect("decode");
         assert_eq!(p.w.max(p.h), 100);
+        let big = super::preview(&src).expect("preview");
+        assert!(big.starts_with(&[0xFF, 0xD8]));
+        assert!(super::decode_bytes(&big, 4096).is_some());
+        assert!(super::preview(&dir.join("missing.png")).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

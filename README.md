@@ -24,9 +24,9 @@
 
 | | |
 |---|---|
-| **9.1 MB** | the whole Windows app, in a single file |
-| **3.2 MB** | the Windows installer |
-| **10.9 MB** | the Android app |
+| **9.6 MB** | the whole Windows app, in a single file |
+| **3.3 MB** | the Windows installer |
+| **11.1 MB** | the Android app |
 | **0** | servers between you and Telegram |
 
 ## Get started in a minute
@@ -62,20 +62,21 @@ Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tua
 - **Light.** A few megabytes to download. On Windows it uses about 61 MB of RAM with a 25-file sample library open.
 - **Private.** The apps talk straight to Telegram. There is no NexDrive server and no NexDrive account.
 - **Your folders follow you.** The folder tree is stored on Telegram too. Sign in on another PC or phone and your library is rebuilt.
-- **Never compressed.** Photos, videos and documents are stored as the original files.
+- **Never compressed.** Photos, videos and documents are stored as the original files. Quick previews are separate small copies.
 
 ## Features
 
 | | |
 |---|---|
 | 🗂 **Real folders** | Nested folders, rename, stars, trash with undo; drag files in from Explorer and back out, copy them with Ctrl+C straight into a chat, or share them to NexDrive from any Android app |
-| 🖼 **Photos and videos** | Monthly timeline, in-app viewer with zoom; videos stream without a full download (in the app on Android, in your browser on Windows) |
+| 🖼 **Photos and videos** | Monthly timeline, in-app viewer with zoom. Photos open at once from a small quick preview while the original loads; videos stream without a full download (in the app on Android, in your browser on Windows) |
 | 📚 **Collections** | Group files from different folders without duplicating data |
 | ⚡ **Parallel transfers** | Several parts of a file move at once; pause and resume, even after restarting the app |
 | 📦 **Large files** | Split automatically above Telegram's limit, then rejoined and verified with BLAKE3 on download |
 | 📄 **Document preview** | PDF, Word, Excel, PowerPoint, CSV, text and code open inside the app, no Office needed |
+| ✅ **Folder check** | Windows: compare a folder on your PC with its copy on Telegram, file by file, before you delete anything, and upload what is missing |
 | 🔄 **Automatic backup** | Windows: any folders, while the app is open or in the tray. Android: the folders you choose, such as the camera's, even when the app is closed, on Wi-Fi only if you like |
-| 🔐 **End-to-end encryption** | Optional, covers names and contents of new files (Argon2id, XChaCha20-Poly1305) |
+| 🔐 **End-to-end encryption** | Optional, covers names, contents and quick previews of new files (Argon2id, XChaCha20-Poly1305) |
 | 📱 **Send from your phone** | Post a file to the NexDrive channel in Telegram and it shows up on your PC |
 | 🔎 **Accent-insensitive search** | Type `cafe` to find `Café` |
 | 👥 **Several accounts** | Sign in to more than one Telegram account; all of them keep syncing and transferring |

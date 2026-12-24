@@ -31,6 +31,9 @@ pub struct LocalRemote {
     /// Number of upcoming calls that fail with a network error (tests).
     pub fail_next: AtomicU32,
     pub parts_sent: AtomicU32,
+    /// Full parts and small ranges read so far.
+    pub reads: AtomicU32,
+    pub ranges: AtomicU32,
     /// Number of upcoming sends answered with a flood wait of `flood_secs` (tests).
     pub flood_sends: AtomicU32,
     pub flood_secs: AtomicU64,
@@ -55,6 +58,8 @@ impl LocalRemote {
             delay_ms: 0.into(),
             fail_next: 0.into(),
             parts_sent: 0.into(),
+            reads: 0.into(),
+            ranges: 0.into(),
             flood_sends: 0.into(),
             flood_secs: 1.into(),
             reject_groups: false.into(),
@@ -181,10 +186,23 @@ impl Remote for LocalRemote {
     async fn read(&self, msg: i32, offset: u64) -> RResult<Vec<u8>> {
         use std::io::{Read, Seek, SeekFrom};
         self.lag().await?;
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let mut f = std::fs::File::open(self.blob(msg)).map_err(io)?;
         f.seek(SeekFrom::Start(offset)).map_err(io)?;
         let mut v = Vec::new();
         f.take(crate::model::WIRE_CHUNK).read_to_end(&mut v).map_err(io)?;
+        Ok(v)
+    }
+    async fn read_at(&self, msg: i32, offset: u64, len: u32) -> RResult<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        assert!(offset % 1024 == 0 && len % 1024 == 0 && len > 0 && len <= 512 << 10);
+        assert!(offset >> 20 == (offset + len as u64 - 1) >> 20, "crosses a megabyte");
+        self.lag().await?;
+        self.ranges.fetch_add(1, Ordering::Relaxed);
+        let mut f = std::fs::File::open(self.blob(msg)).map_err(io)?;
+        f.seek(SeekFrom::Start(offset)).map_err(io)?;
+        let mut v = Vec::new();
+        f.take(len as u64).read_to_end(&mut v).map_err(io)?;
         Ok(v)
     }
     async fn thumb(&self, msg: i32) -> RResult<Option<Vec<u8>>> {

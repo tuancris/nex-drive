@@ -4,7 +4,7 @@ use crate::mail::Mail;
 use crate::model::*;
 use crate::remote::*;
 use crate::store::Store;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,17 @@ pub enum Cmd {
     Download { ids: Vec<Id>, dir: PathBuf },
     /// Downloads to the cache, then reports [`Event::Ready`].
     Fetch { id: Id, purpose: Purpose },
+    /// Shows a file in the viewer. Pictures appear first as a smaller copy, see [`Event::Medium`]; without `full`
+    /// that is all, if there is one.
+    View { id: Id, full: bool },
+    /// The viewer moved on: stop the download, but keep what is already here.
+    Unview(Id),
+    /// Loads the smaller copy of a picture that will probably be shown next.
+    Warm(Id),
+    /// Compares a folder on this device with one in the vault, see [`Event::Check`].
+    Check { folder: Id, path: PathBuf },
+    /// Uploads what a check found missing.
+    Complete(Box<crate::verify::Check>),
     Thumb(Id),
     Stream(Id),
     Pause(Option<i64>),
@@ -72,13 +83,19 @@ pub enum Event {
     List { seq: u64, items: Arc<Vec<Item>>, crumbs: Vec<(Id, String)> },
     /// Every live folder, for the move destination picker.
     Folders(Vec<Item>),
-    Side { albums: Vec<Album>, stats: Stats, backups: Vec<Backup>, encrypted: bool },
+    Side { albums: Vec<Album>, stats: Stats, backups: Vec<Backup>, encrypted: bool, copies_left: u32 },
     Transfers(TransferList),
     /// The data changed; the UI should query again.
     Changed,
     Thumb { id: Id, path: Option<PathBuf> },
+    /// Thumbnails that were missing may exist now.
+    Thumbs,
+    /// A smaller copy of a picture whose original is not here yet.
+    Medium { id: Id, path: PathBuf },
+    Check(crate::verify::Check),
     Ready { id: Id, purpose: Purpose, path: std::result::Result<PathBuf, String> },
-    Progress { id: Id, done: u64, total: u64 },
+    /// `wait`: seconds until Telegram allows the next request.
+    Progress { id: Id, done: u64, total: u64, wait: i64 },
     StreamUrl(String),
     /// A queued download is complete.
     Saved(PathBuf),
@@ -96,6 +113,8 @@ pub struct Hooks {
     pub emit: Box<dyn Fn(Event) + Send + Sync>,
     /// Creates a JPEG thumbnail from a file; called on its own thread.
     pub thumb: Box<ThumbFn>,
+    /// Creates a JPEG that fills a screen (long side 1600 px) from a picture.
+    pub preview: Box<ThumbFn>,
     /// Wraps/unwraps a key with the operating system's facility (DPAPI on Windows).
     pub protect: fn(&[u8]) -> Option<Vec<u8>>,
     pub unprotect: fn(&[u8]) -> Option<Vec<u8>>,
@@ -116,6 +135,9 @@ pub struct Os {
     pub cache_limit: u64,
     /// May watched folders be scanned now?
     pub may_backup: fn() -> bool,
+    /// May small copies be uploaded now? How often to look for new ones.
+    pub may_pack: fn() -> bool,
+    pub pack_every: Duration,
 }
 impl Default for Os {
     fn default() -> Self {
@@ -126,6 +148,8 @@ impl Default for Os {
             inbox: None,
             cache_limit: 2 << 30,
             may_backup: || true,
+            may_pack: || true,
+            pack_every: crate::previews::EVERY,
         }
     }
 }
@@ -146,10 +170,17 @@ pub struct Inner {
     /// Sync and rebuild must not overlap.
     pub(crate) sync_lock: tokio::sync::Mutex<()>,
     /// Downloads to the cache, with everyone who waits for them.
-    fetching: Mutex<HashMap<Id, Vec<Purpose>>>,
+    fetching: Mutex<HashMap<Id, Fetching>>,
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     thumbs: Semaphore,
     pub(crate) stream: tokio::sync::OnceCell<(u16, String)>,
     pub(crate) sizes: Mutex<()>,
+}
+
+struct Fetching {
+    purposes: Vec<Purpose>,
+    full: bool,
+    stop: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -162,7 +193,7 @@ pub struct Live {
 /// Telegram limits each kind of request separately, so a wait for one must not stop the others.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// File contents, both ways.
+    /// Uploading file contents.
     Data,
     /// Turning finished uploads into documents.
     Stage,
@@ -170,19 +201,50 @@ pub enum Kind {
     Send,
     /// Reading the message list and deleting.
     Other,
+    /// Queued downloads.
+    Down,
+    /// What the user is looking at right now. It never queues behind other transfers.
+    View,
+}
+const KINDS: usize = 6;
+
+/// Concurrent requests of one kind: fewer after a flood wait, slowly more while everything is fine.
+struct Lane {
+    sem: Semaphore,
+    limit: AtomicU64,
+    ok: AtomicU64,
+}
+impl Lane {
+    const MAX: u64 = 12;
+    const START: u64 = 8;
+    fn new() -> Self {
+        Lane { sem: Semaphore::new(Self::START as usize), limit: Self::START.into(), ok: 0.into() }
+    }
 }
 
 /// Gate for every request: limits concurrent transfers, remembers flood waits, retries after network drops.
 pub struct Gate {
-    sem: Semaphore,
-    limit: AtomicU64,
-    ok: AtomicU64,
-    until: [AtomicI64; 4],
+    /// Uploads, downloads, viewer.
+    lanes: [Lane; 3],
+    until: [AtomicI64; KINDS],
+    /// Milliseconds between posted files. Zero until Telegram has asked for a long wait.
+    pace: AtomicU64,
+    /// Files posted since the pace last changed, and the time (ms) from which the next one may go.
+    sent: AtomicU64,
+    next: AtomicU64,
 }
 impl Gate {
-    const MAX: u64 = 12;
-    fn new(send_until: i64) -> Self {
-        Gate { sem: Semaphore::new(8), limit: 8.into(), ok: 0.into(), until: [0.into(), 0.into(), send_until.into(), 0.into()] }
+    fn new(until: [i64; KINDS]) -> Self {
+        let lanes = [Lane::new(), Lane::new(), Lane::new()];
+        Gate { lanes, until: until.map(Into::into), pace: 0.into(), sent: 0.into(), next: 0.into() }
+    }
+    fn lane(&self, k: Kind) -> Option<&Lane> {
+        match k {
+            Kind::Data => Some(&self.lanes[0]),
+            Kind::Down => Some(&self.lanes[1]),
+            Kind::View => Some(&self.lanes[2]),
+            _ => None,
+        }
     }
     /// Seconds left before requests of this kind are allowed again.
     pub(crate) fn wait(&self, k: Kind) -> i64 {
@@ -216,32 +278,76 @@ impl Inner {
     pub(crate) async fn once<T>(&self, k: Kind, f: impl Future<Output = RResult<T>>) -> RResult<T> {
         let g = &self.gate;
         // Only transfers count toward the limit, so a few large files cannot hold up messages.
-        let permit = if k == Kind::Data { Some(g.sem.acquire().await.expect("the semaphore is never closed")) } else { None };
+        let lane = g.lane(k);
+        let permit = match lane {
+            Some(l) => Some(l.sem.acquire().await.expect("the semaphore is never closed")),
+            None => None,
+        };
         let r = f.await;
         if let Err(RemoteErr::Flood(s)) = &r {
             // Halve the number of concurrent transfers, keeping at least two.
-            let lim = g.limit.load(Ordering::Relaxed);
-            if let Some(p) = permit
-                && lim > 2
-            {
-                p.forget();
-                let cut = g.sem.forget_permits((lim / 2).saturating_sub(1) as usize) as u64;
-                g.limit.fetch_sub(cut + 1, Ordering::Relaxed);
+            if let (Some(p), Some(l)) = (permit, lane) {
+                let lim = l.limit.load(Ordering::Relaxed);
+                if lim > 2 {
+                    p.forget();
+                    let cut = l.sem.forget_permits((lim / 2).saturating_sub(1) as usize) as u64;
+                    l.limit.fetch_sub(cut + 1, Ordering::Relaxed);
+                }
             }
             let until = now() + *s as i64 + 1;
-            g.until[k as usize].fetch_max(until, Ordering::Relaxed);
-            if k == Kind::Send {
-                let _ = self.store.set_meta("flood_until", &until.to_string());
+            // Telegram counts all downloads together.
+            let same: &[Kind] = if matches!(k, Kind::Down | Kind::View) { &[Kind::Down, Kind::View] } else { &[k] };
+            for k in same {
+                g.until[*k as usize].fetch_max(until, Ordering::Relaxed);
             }
+            if k == Kind::Send && *s >= 60 {
+                let p = g.pace.load(Ordering::Relaxed);
+                g.pace.store((p * 2).clamp(1500, 6000), Ordering::Relaxed);
+                g.sent.store(0, Ordering::Relaxed);
+            }
+            // Restarting the app must not ask again before the time is up.
+            let all: Vec<i64> = g.until.iter().map(|u| u.load(Ordering::Relaxed)).collect();
+            let _ = self.store.set_meta("flood", &serde_json::to_string(&all).unwrap_or_default());
             self.transfers_dirty.store(true, Ordering::Relaxed);
-        } else if r.is_ok() && permit.is_some() && g.ok.fetch_add(1, Ordering::Relaxed) % 200 == 199 {
-            let lim = g.limit.load(Ordering::Relaxed);
-            if lim < Gate::MAX {
-                g.limit.fetch_add(1, Ordering::Relaxed);
-                g.sem.add_permits(1);
+        } else if r.is_ok()
+            && let Some(l) = lane
+        {
+            // Back to normal soon, then carefully beyond it.
+            let lim = l.limit.load(Ordering::Relaxed);
+            let step = if lim < Lane::START { 25 } else { 200 };
+            if l.ok.fetch_add(1, Ordering::Relaxed) % step == step - 1 && lim < Lane::MAX {
+                l.limit.fetch_add(1, Ordering::Relaxed);
+                l.sem.add_permits(1);
             }
         }
         r
+    }
+
+    /// Posting slows down after a long wait, because posting at full speed only leads to the next one.
+    pub(crate) async fn pace(&self) {
+        let left = self.gate.next.load(Ordering::Relaxed).saturating_sub(now_ms());
+        tokio::time::sleep(Duration::from_millis(left.min(60_000))).await;
+    }
+    pub(crate) fn sent(&self, files: u64) {
+        let g = &self.gate;
+        let p = g.pace.load(Ordering::Relaxed);
+        g.next.store(now_ms() + p * files, Ordering::Relaxed);
+        if p > 0 && g.sent.fetch_add(files, Ordering::Relaxed) + files >= 200 {
+            g.sent.store(0, Ordering::Relaxed);
+            g.pace.store(if p <= 1000 { 0 } else { p * 2 / 3 }, Ordering::Relaxed);
+        }
+    }
+
+    /// Only one task at a time for the same `what`.
+    pub(crate) async fn turn(&self, what: String) -> tokio::sync::OwnedMutexGuard<()> {
+        let m = {
+            let mut t = self.turns.lock();
+            if t.len() > 200 {
+                t.retain(|_, m| Arc::strong_count(m) > 1);
+            }
+            t.entry(what).or_default().clone()
+        };
+        m.lock_owned().await
     }
 
     pub(crate) async fn call<T, F, Fut>(&self, k: Kind, mut f: F) -> RResult<T>
@@ -287,12 +393,13 @@ impl Inner {
         }
     }
 
-    fn side(&self) -> Result<()> {
+    pub(crate) fn side(&self) -> Result<()> {
         self.emit(Event::Side {
             albums: self.store.albums()?,
             stats: self.store.stats()?,
             backups: self.store.backups()?,
             encrypted: self.store.key_info()?.is_some(),
+            copies_left: self.store.preview_left()?,
         });
         Ok(())
     }
@@ -307,7 +414,7 @@ impl Inner {
         Ok(())
     }
 
-    fn thumb_path(&self, id: &str) -> PathBuf {
+    pub(crate) fn thumb_path(&self, id: &str) -> PathBuf {
         self.dir.join("thumbs").join(format!("{id}.jpg"))
     }
     pub(crate) fn put_thumb(&self, id: &str, jpg: &[u8]) {
@@ -325,14 +432,21 @@ impl Inner {
             return Ok(Some(p));
         }
         let _s = self.thumbs.acquire().await?;
+        if p.exists() || self.pack_thumb(id).await.unwrap_or(false) {
+            return Ok(Some(p));
+        }
         let Some(f) = self.store.file(id)?.filter(|f| f.complete) else { return Ok(None) };
         let mut jpg = None;
-        if !f.item.enc {
-            jpg = self.call(Kind::Data, || self.remote.thumb(f.vols[0].msg)).await.unwrap_or(None);
+        if let Some(src) = self.local(&f.item, true) {
+            let me = self.clone();
+            jpg = tokio::task::spawn_blocking(move || (me.hooks.thumb)(&src)).await?;
+        }
+        if jpg.is_none() && !f.item.enc {
+            jpg = self.call(Kind::Down, || self.remote.thumb(f.vols[0].msg)).await.unwrap_or(None);
         }
         // No thumbnail on the channel: make one from the original if it is small enough.
-        if jpg.is_none() && f.item.cat == Cat::Image && f.item.size < 24 << 20 {
-            let path = self.cached(&f.item, false).await?;
+        if jpg.is_none() && f.item.cat == Cat::Image && f.item.size < crate::previews::THUMB_FROM {
+            let path = self.cached(&f.item, Kind::Down, |_| {}).await?;
             let me = self.clone();
             jpg = tokio::task::spawn_blocking(move || (me.hooks.thumb)(&path)).await?;
         }
@@ -342,30 +456,115 @@ impl Inner {
     }
 
     /// The original file in the cache, downloaded if missing.
-    async fn cached(self: &Arc<Self>, it: &Item, progress: bool) -> Result<PathBuf> {
+    async fn cached(self: &Arc<Self>, it: &Item, k: Kind, progress: impl Fn(u64)) -> Result<PathBuf> {
         if !safe_id(&it.id) {
             bail!("id")
         }
         let dir = self.dir.join("cache").join(&it.id);
         // The extension decides which application opens the file, so keep the original name.
         let path = dir.join(safe_name(&it.name));
+        let _turn = self.turn(format!("file {}", it.id)).await;
         if tokio::fs::metadata(&path).await.is_ok_and(|m| m.len() == it.size) {
             return Ok(path);
         }
         tokio::fs::create_dir_all(&dir).await?;
-        let me = self.clone();
-        let id = it.id.clone();
-        let total = it.size;
-        self.fetch_to(&it.id, &path, move |done| {
-            if progress {
-                me.emit(Event::Progress { id: id.clone(), done, total })
-            }
-        })
-        .await?;
+        self.fetch_to(&it.id, k, &path, progress).await?;
+        // The original is here anyway, so this device can provide small copies if nobody has yet.
+        if matches!(it.cat, Cat::Image | Cat::Video | Cat::Doc) {
+            self.store.want_preview(&it.id)?;
+        }
         let me = self.clone();
         let keep = it.id.clone();
         tokio::task::spawn_blocking(move || me.trim_cache(&keep));
         Ok(path)
+    }
+
+    /// The file for the viewer or another program. `None`: a smaller copy was enough.
+    async fn fetch(self: &Arc<Self>, id: &str) -> Result<Option<PathBuf>> {
+        let it = self.store.item(id)?.ok_or(RemoteErr::NotFound)?;
+        let ask = |f: fn(&Fetching) -> bool| self.fetching.lock().get(id).is_some_and(f);
+        // Other programs get a copy, so that they cannot change the user's own file.
+        if ask(|f| !f.purposes.contains(&Purpose::Open)) {
+            let (me, i) = (self.clone(), it.clone());
+            if let Some(p) = tokio::task::spawn_blocking(move || me.local(&i, false)).await? {
+                return Ok(Some(p));
+            }
+        }
+        if it.cat == Cat::Image
+            && ask(|f| f.purposes.contains(&Purpose::Preview))
+            && let Ok(Some(path)) = self.medium(id).await
+        {
+            self.emit(Event::Medium { id: id.into(), path });
+            // Decided under the lock, so a request for the original cannot get lost in between.
+            let mut f = self.fetching.lock();
+            if f.get(id).is_some_and(|f| !f.full && f.purposes == [Purpose::Preview]) {
+                f.remove(id);
+                return Ok(None);
+            }
+        }
+        let done = AtomicU64::new(0);
+        let tell = |wait| self.emit(Event::Progress { id: id.into(), done: done.load(Ordering::Relaxed), total: it.size, wait });
+        let get = self.cached(&it, Kind::View, |n| {
+            done.store(n, Ordering::Relaxed);
+            tell(0);
+        });
+        tokio::pin!(get);
+        loop {
+            tokio::select! {
+                r = &mut get => return r.map(Some),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    let wait = self.gate.wait(Kind::View);
+                    if wait > 0 {
+                        tell(wait);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn fetch_for(self: &Arc<Self>, id: Id, purpose: Purpose, full: bool) {
+        let stop = Arc::new(Notify::new());
+        {
+            let mut f = self.fetching.lock();
+            if let Some(f) = f.get_mut(&id) {
+                if !f.purposes.contains(&purpose) {
+                    f.purposes.push(purpose);
+                }
+                f.full |= full;
+                return;
+            }
+            f.insert(id.clone(), Fetching { purposes: vec![purpose], full, stop: stop.clone() });
+        }
+        let r = tokio::select! {
+            biased;
+            _ = stop.notified() => return,
+            r = self.fetch(&id) => r,
+        };
+        let path = match r {
+            Ok(None) => return,
+            Ok(Some(p)) => Ok(p),
+            Err(e) => Err(e.to_string()),
+        };
+        let mine = {
+            let mut f = self.fetching.lock();
+            // The entry may already belong to a newer request.
+            if f.get(&id).is_some_and(|f| Arc::ptr_eq(&f.stop, &stop)) { f.remove(&id) } else { None }
+        };
+        for purpose in mine.map(|f| f.purposes).unwrap_or_default() {
+            self.emit(Event::Ready { id: id.clone(), purpose, path: path.clone() });
+        }
+    }
+
+    fn unview(&self, id: &str) {
+        let mut f = self.fetching.lock();
+        if let Some(x) = f.get_mut(id) {
+            x.purposes.retain(|p| *p != Purpose::Preview);
+            if x.purposes.is_empty()
+                && let Some(x) = f.remove(id)
+            {
+                x.stop.notify_one();
+            }
+        }
     }
 
     /// Deletes the oldest cached files until the cache is under its limit.
@@ -437,7 +636,7 @@ impl Inner {
         Ok(())
     }
 
-    fn enqueue_docs(&self, docs: Vec<DocIn>, parent: Id) -> Result<()> {
+    pub(crate) fn enqueue_docs(&self, docs: Vec<DocIn>, parent: Id) -> Result<()> {
         let (mut ops, mut files, mut made) = (vec![], vec![], HashMap::new());
         for d in docs {
             let par = d.dirs.iter().fold(parent.clone(), |p, n| self.ensure_dir(&p, n, &mut ops, &mut made));
@@ -683,7 +882,9 @@ impl Inner {
                 self.changed();
                 self.transfers_dirty.store(true, Ordering::Relaxed);
             }
-            Cmd::SetKey(_) | Cmd::Fetch { .. } | Cmd::Thumb(_) | Cmd::Stream(_) | Cmd::Rebuild | Cmd::Logout => unreachable!(),
+            Cmd::Complete(c) => self.complete(&c)?,
+            Cmd::Unview(id) => self.unview(&id),
+            Cmd::SetKey(_) | Cmd::Fetch { .. } | Cmd::View { .. } | Cmd::Warm(_) | Cmd::Check { .. } | Cmd::Thumb(_) | Cmd::Stream(_) | Cmd::Rebuild | Cmd::Logout => unreachable!(),
         }
         Ok(())
     }
@@ -694,26 +895,19 @@ impl Inner {
                 let path = self.thumb(&id).await.unwrap_or(None);
                 self.emit(Event::Thumb { id, path });
             }
-            Cmd::Fetch { id, purpose } => {
+            Cmd::Fetch { id, purpose } => self.fetch_for(id, purpose, true).await,
+            Cmd::View { id, full } => self.fetch_for(id, Purpose::Preview, full).await,
+            Cmd::Warm(id) => {
+                let it = self.store.item(&id)?.filter(|i| i.cat == Cat::Image);
+                let me = self.clone();
+                // Nothing to load if the original is here. A failure only means that the picture appears later.
+                if let Some(it) = it
+                    && tokio::task::spawn_blocking(move || me.local(&it, false)).await?.is_none()
                 {
-                    let mut f = self.fetching.lock();
-                    if let Some(v) = f.get_mut(&id) {
-                        if !v.contains(&purpose) {
-                            v.push(purpose);
-                        }
-                        return Ok(());
-                    }
-                    f.insert(id.clone(), vec![purpose]);
-                }
-                let r = match self.store.item(&id)? {
-                    Some(it) => self.cached(&it, true).await,
-                    None => Err(anyhow!(RemoteErr::NotFound)),
-                };
-                let r = r.map_err(|e| e.to_string());
-                for purpose in self.fetching.lock().remove(&id).unwrap_or_default() {
-                    self.emit(Event::Ready { id: id.clone(), purpose, path: r.clone() });
+                    let _ = self.medium(&id).await;
                 }
             }
+            Cmd::Check { folder, path } => self.check(folder, path).await,
             Cmd::Stream(id) => {
                 let url = crate::stream::url(&self, &id).await?;
                 self.emit(Event::StreamUrl(url));
@@ -764,11 +958,15 @@ impl Inner {
                     r.speed = x.speed as u64;
                 }
             }
-            l.flood_secs = [Kind::Data, Kind::Stage, Kind::Send].map(|k| self.gate.wait(k)).into_iter().max().unwrap_or(0);
+            l.flood_secs = [Kind::Data, Kind::Stage, Kind::Send, Kind::Down].map(|k| self.gate.wait(k)).into_iter().max().unwrap_or(0);
             drop(live);
             self.emit(Event::Transfers(l));
         }
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// IDs come from the channel and are used as file names, so only safe characters are accepted.
@@ -799,11 +997,16 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(rt: &Handle, dir: &Path, remote: Arc<dyn Remote>, hooks: Hooks) -> Result<Engine> {
-        for d in ["thumbs", "cache"] {
+        for d in ["thumbs", "previews", "cache"] {
             std::fs::create_dir_all(dir.join(d))?;
         }
         let store = Store::open(&dir.join("nexdrive.db"))?;
-        let flood = store.meta("flood_until")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut flood = [0; KINDS];
+        // Up to 0.4.2 only the wait for posting was kept.
+        flood[Kind::Send as usize] = store.meta("flood_until")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        if let Some(v) = store.meta("flood")?.and_then(|v| serde_json::from_str::<Vec<i64>>(&v).ok()) {
+            flood.iter_mut().zip(v).for_each(|(a, b)| *a = b);
+        }
         let inner = Arc::new(Inner {
             store,
             remote,
@@ -819,6 +1022,7 @@ impl Engine {
             mail: Default::default(),
             sync_lock: Default::default(),
             fetching: Default::default(),
+            turns: Default::default(),
             thumbs: Semaphore::new(4),
             stream: Default::default(),
             sizes: Default::default(),
@@ -837,6 +1041,8 @@ impl Engine {
         tasks.push(rt.spawn(async move { i.schedule().await }).abort_handle());
         let i = inner.clone();
         tasks.push(rt.spawn(async move { i.mailer().await }).abort_handle());
+        let i = inner.clone();
+        tasks.push(rt.spawn(async move { i.packer().await }).abort_handle());
         let i = inner.clone();
         tasks.push(rt.spawn(async move {
             let mut last = Instant::now();

@@ -89,7 +89,7 @@ async fn serve(me: Arc<Inner>, s: TcpStream, token: String, port: u16) -> Result
     let f = Arc::new(f);
     let fetch = |i: u64| {
         let (me, f) = (me.clone(), f.clone());
-        tokio::spawn(async move { me.read_chunk(&f, i).await })
+        tokio::spawn(async move { me.read_chunk(&f, i, crate::engine::Kind::View).await })
     };
     // Read a few parts ahead for smooth playback.
     let mut q = std::collections::VecDeque::new();

@@ -42,9 +42,15 @@ fn array(env: &mut JNIEnv, r: JObject) -> jni::errors::Result<Option<Vec<u8>>> {
 }
 
 fn thumb(p: &Path) -> Option<Vec<u8>> {
+    picture("thumb", p)
+}
+fn preview(p: &Path) -> Option<Vec<u8>> {
+    picture("preview", p)
+}
+fn picture(name: &str, p: &Path) -> Option<Vec<u8>> {
     call(|env, c| {
         let s = env.new_string(p.to_string_lossy())?;
-        let r = env.call_static_method(c, "thumb", "(Ljava/lang/String;)[B", &[JValue::Object(&s)])?.l()?;
+        let r = env.call_static_method(c, name, "(Ljava/lang/String;)[B", &[JValue::Object(&s)])?.l()?;
         array(env, r)
     })?
 }
@@ -101,6 +107,7 @@ pub fn sys() -> Sys {
             });
         },
         thumb,
+        preview,
         // Keys are wrapped by the Android Keystore.
         protect: |b| bytes("seal", b),
         unprotect: |b| bytes("open", b),

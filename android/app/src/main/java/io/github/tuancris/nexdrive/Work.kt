@@ -71,7 +71,7 @@ class TransferService : Service() {
                 .setSmallIcon(R.drawable.i_upload)
                 .setColor(0xFF2F6BFF.toInt())
                 .setContentTitle("${t("Đang truyền", "Transferring")} $left ${t("file", if (left == 1) "file" else "files")}")
-                .setContentText(if (flood > 0) "${t("Telegram bắt chờ", "Telegram asked to wait")} ${flood}s" else "${human(speed)}/s")
+                .setContentText(if (flood > 0) rest(flood) else "${human(speed)}/s")
                 .setProgress(1000, ((Nex.transfers[Nex.current] ?: Transfers()).progress() * 1000).toInt(), false)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)

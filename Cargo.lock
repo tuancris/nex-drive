@@ -1095,7 +1095,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "nex-android"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "jni",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "nex-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "nex-docs"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "nex-telegram"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1165,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "nexdrive"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "accesskit",
  "accesskit_windows",

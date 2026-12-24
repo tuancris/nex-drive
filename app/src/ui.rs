@@ -98,6 +98,8 @@ pub enum Act {
     ViewerZoom(bool),
     ViewerSheet(usize),
     ViewerBar,
+    CheckAsk,
+    CheckFix,
     LoginPhone,
     LoginQr,
     LoginGo,
@@ -163,6 +165,8 @@ pub enum Modal {
     Key { create: bool, err: String },
     Settings,
     Info(Item, String),
+    /// Comparing a folder on this PC with the library, and the result.
+    Check(Box<nex_core::Check>),
 }
 
 pub struct MenuItem {
@@ -188,7 +192,11 @@ pub struct Viewer {
     pub bmp: Option<ID2D1Bitmap>,
     pub doc: Option<DocView>,
     pub err: Option<String>,
+    /// The original is on screen, not a smaller copy.
+    pub full: bool,
     pub prog: (u64, u64),
+    /// Seconds until Telegram lets the download go on.
+    pub wait: i64,
     pub zoom: f32,
     pub pan: (f32, f32),
 }
@@ -314,6 +322,8 @@ pub struct Ui {
     pub modal_scroll: f32,
     pub menu: Option<Menu>,
     pub viewer: Option<Viewer>,
+    /// Files whose small copies still have to be made and uploaded.
+    copies: u32,
     opening: Option<(Id, String, u64, u64)>,
     copying: Option<Copying>,
     toasts: Vec<Toast>,
@@ -404,6 +414,7 @@ impl Ui {
             modal_scroll: 0.0,
             menu: None,
             viewer: None,
+            copies: 0,
             opening: None,
             copying: None,
             toasts: vec![],
@@ -623,15 +634,27 @@ impl Ui {
                         self.activate(id);
                     }
                 }
-                Msg::Thumb(..) | Msg::Preview(..) | Msg::Page(..) if !here => {}
+                Msg::Thumb(..) | Msg::Preview(..) | Msg::Medium(..) | Msg::Page(..) if !here => {}
                 Msg::Thumb(id, p) => {
                     let t = p.and_then(|p| self.g.bitmap(&p)).map_or(Thumb::No, Thumb::Yes);
                     self.thumbs.insert(id, (t, self.frame));
                 }
+                Msg::Medium(id, p) => {
+                    if let Some(v) = self.viewer.as_mut().filter(|v| v.item.id == id && !v.full)
+                        && let Some(b) = p.and_then(|p| self.g.bitmap(&p))
+                    {
+                        v.bmp = Some(b);
+                    }
+                }
                 Msg::Preview(id, p) => {
                     if let Some(v) = self.viewer.as_mut().filter(|v| v.item.id == id) {
                         match p {
-                            Ok(Doc::Image(p)) => v.bmp = self.g.bitmap(&p),
+                            Ok(Doc::Image(p)) => {
+                                if let Some(b) = self.g.bitmap(&p) {
+                                    v.bmp = Some(b);
+                                }
+                                v.full = true;
+                            }
                             Ok(d) => v.doc = Some(DocView::new(d)),
                             Err(e) => v.err = Some(e),
                         }
@@ -785,7 +808,8 @@ impl Ui {
                 }
             }
             Event::Changed => self.reload(),
-            Event::Side { albums, stats, backups, encrypted } => {
+            Event::Side { albums, stats, backups, encrypted, copies_left } => {
+                self.copies = copies_left;
                 self.albums = albums;
                 self.stats = stats;
                 self.backups = backups;
@@ -835,9 +859,10 @@ impl Ui {
                     }
                 }
             }
-            Event::Progress { id, done, total } => {
+            Event::Progress { id, done, total, wait } => {
                 if let Some(v) = self.viewer.as_mut().filter(|v| v.item.id == id) {
                     v.prog = (done, total);
+                    v.wait = wait;
                 }
                 if let Some(o) = self.opening.as_mut().filter(|o| o.0 == id) {
                     (o.2, o.3) = (done, total);
@@ -867,7 +892,15 @@ impl Ui {
                 self.busy = false;
                 self.toast(ok, &text, None)
             }
-            Event::Thumb { .. } | Event::Saved(_) | Event::LoggedOut => {}
+            Event::Thumbs => self.thumbs.retain(|_, t| !matches!(t.0, Thumb::No)),
+            Event::Check(c) => {
+                if let Some(Modal::Check(m)) = &mut self.modal
+                    && (&m.folder, &m.path) == (&c.folder, &c.path)
+                {
+                    **m = c;
+                }
+            }
+            Event::Thumb { .. } | Event::Medium { .. } | Event::Saved(_) | Event::LoggedOut => {}
         }
     }
 
@@ -1058,7 +1091,7 @@ impl Ui {
             }
             Act::Trash => {
                 if !ids.is_empty() && self.view != View::Trash {
-                    self.viewer = None;
+                    self.close_viewer();
                     let n = ids.len();
                     self.ops(vec![Op::Trash { ids: ids.clone(), ts: now() }]);
                     let s = format!("{} {n} {}", t("Đã chuyển", "Moved"), t("mục vào thùng rác", "item(s) to trash"));
@@ -1203,8 +1236,21 @@ impl Ui {
                 self.focus = Field::None;
             }
             Act::Ok => self.submit(),
-            Act::ViewerClose => self.viewer = None,
+            Act::ViewerClose => self.close_viewer(),
             Act::ViewerStep(d) => self.step_viewer(d),
+            Act::CheckAsk => {
+                let Some(it) = ids.first().and_then(|id| self.items.iter().find(|i| &i.id == id && i.is_folder())).cloned() else { return };
+                if let Some(path) = win::pick(self.hwnd, true).pop() {
+                    self.modal_scroll = 0.0;
+                    self.modal = Some(Modal::Check(Box::new(nex_core::Check { folder: it.id.clone(), path: path.clone(), ..Default::default() })));
+                    self.send(Cmd::Check { folder: it.id, path });
+                }
+            }
+            Act::CheckFix => {
+                if let Some(Modal::Check(c)) = self.modal.take() {
+                    self.send(Cmd::Complete(c));
+                }
+            }
             Act::ViewerZoom(more) => {
                 if let Some(d) = self.viewer.as_mut().and_then(|v| v.doc.as_mut()) {
                     d.zoom_by(if more { 1.2 } else { 1.0 / 1.2 });
@@ -1406,12 +1452,29 @@ impl Ui {
             }
         }
     }
+    fn close_viewer(&mut self) {
+        // Nobody waits for the rest of this file anymore. What is here already is kept.
+        if let Some(v) = self.viewer.take()
+            && !v.full
+        {
+            self.send(Cmd::Unview(v.item.id));
+        }
+    }
     fn view_item(&mut self, it: Item) {
-        if crate::doc::supported(&it) {
+        self.close_viewer();
+        if it.cat == Cat::Image {
+            self.send(Cmd::View { id: it.id.clone(), full: true });
+            // The neighbors come next, so have their smaller copies ready.
+            if let Some(i) = self.items.iter().position(|x| x.id == it.id) {
+                for n in [Some(i + 1), i.checked_sub(1)].into_iter().flatten().filter_map(|n| self.items.get(n)).filter(|n| n.cat == Cat::Image) {
+                    self.send(Cmd::Warm(n.id.clone()));
+                }
+            }
+        } else if crate::doc::supported(&it) {
             self.send(Cmd::Fetch { id: it.id.clone(), purpose: Purpose::Preview });
         }
         self.focus = Field::None;
-        self.viewer = Some(Viewer { bmp: None, doc: None, err: None, prog: (0, it.size), zoom: 1.0, pan: (0.0, 0.0), item: it });
+        self.viewer = Some(Viewer { bmp: None, doc: None, err: None, full: false, wait: 0, prog: (0, it.size), zoom: 1.0, pan: (0.0, 0.0), item: it });
     }
     fn step_viewer(&mut self, d: i32) {
         let Some(v) = &self.viewer else { return };
@@ -1495,6 +1558,9 @@ impl Ui {
             v.push(None);
             v.push(mi('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)));
             v.push(mi('\u{E838}', t("Tải xuống vào…", "Download to…"), Act::Download(true)));
+            if one && first.is_folder() {
+                v.push(mi('\u{E930}', t("So với thư mục trên máy…", "Compare with a folder on this PC…"), Act::CheckAsk));
+            }
             v.push(None);
             if one {
                 v.push(mi('\u{E8AC}', t("Đổi tên", "Rename"), Act::Rename));
@@ -1928,7 +1994,7 @@ impl Ui {
         }
         if self.viewer.is_some() {
             return match k {
-                ESC | SPACE => self.viewer = None,
+                ESC | SPACE => self.close_viewer(),
                 LEFT | UP => self.step_viewer(-1),
                 RIGHT | DOWN => self.step_viewer(1),
                 ENTER => self.act(Act::ViewerOpen),
@@ -2434,6 +2500,11 @@ impl Ui {
         let (i, col, tip) = match (&err, busy) {
             (Some(e), _) => ('\u{E783}', th.danger, e.clone()),
             (None, true) => ('\u{E895}', th.accent, t("Đang đồng bộ", "Syncing").into()),
+            _ if self.copies > 0 => (
+                '\u{E895}',
+                th.accent,
+                format!("{} {}", t("Đang tạo ảnh xem nhanh, còn", "Making quick previews, left:"), self.copies),
+            ),
             _ => (icons::SYNCED, th.ok, t("Đã đồng bộ, bấm để kiểm tra lại (F5)", "In sync, click to check again (F5)").into()),
         };
         self.icon_btn(r(x, 8.0, 32.0, 32.0), i, &tip, Act::Sync, col);
@@ -2680,6 +2751,12 @@ impl Ui {
         }
     }
 
+    pub fn thumb_of(&self, it: &Item) -> Option<ID2D1Bitmap> {
+        match self.thumbs.get(&it.id) {
+            Some((Thumb::Yes(b), _)) => Some(b.clone()),
+            _ => None,
+        }
+    }
     /// Draws the thumbnail if there is one, otherwise the file type icon.
     pub fn draw_thumb(&mut self, it: &Item, q: R, rad: f32, icon: f32) {
         // Pages of a document are unreadable at list size; its icon says more.
@@ -2873,7 +2950,7 @@ impl Ui {
         let left = l.active + l.queued;
         let speed: u64 = l.rows.iter().map(|x| x.speed).sum();
         let head = if l.flood_secs > 0 {
-            let s = format!("{} {}s", t("Telegram bắt chờ", "Telegram asked to wait"), l.flood_secs);
+            let s = rest(l.flood_secs);
             if speed > 0 { format!("{s} · {}/s", human(speed)) } else { s }
         } else if left > 0 {
             format!("{} {left} {} · {}/s", t("Đang truyền", "Transferring"), t("file", if left == 1 { "file" } else { "files" }), human(speed))
@@ -2884,7 +2961,7 @@ impl Ui {
         } else {
             t("Đã xong", "All done").into()
         };
-        self.g.text(&head, r(q.x + 18.0, q.y, q.w - 140.0, 48.0), 14.0, Wt::Semi, Al::L, if l.flood_secs > 0 { th.star } else { th.text });
+        self.g.text(&head, r(q.x + 18.0, q.y, q.w - 126.0, 48.0), if l.flood_secs > 0 { 13.0 } else { 14.0 }, Wt::Semi, Al::L, if l.flood_secs > 0 { th.star } else { th.text });
         self.say(r(q.x + 18.0, q.y, q.w - 140.0, 48.0), &head);
         let mut x = q.right() - 42.0;
         self.icon_btn(r(x, q.y + 8.0, 32.0, 32.0), '\u{E70D}', t("Thu gọn", "Collapse"), Act::Panel, th.sub);
@@ -3082,6 +3159,14 @@ pub fn date(ts: i64) -> String {
     format!("{d:02}/{m:02}/{y}")
 }
 /// Date and time of day.
+/// Telegram wants a pause of this many seconds.
+pub fn rest(secs: i64) -> String {
+    if secs < 60 {
+        return format!("{} {secs}s", t("Telegram cho nghỉ", "Telegram asked for a break of"));
+    }
+    let s = stamp(now() + secs);
+    format!("{} {}", t("Telegram cho nghỉ, tự chạy tiếp lúc", "Telegram break, continues at"), &s[s.len() - 5..])
+}
 pub fn stamp(ts: i64) -> String {
     let s = (ts + win::tz_offset()).rem_euclid(86400);
     format!("{} {:02}:{:02}", date(ts), s / 3600, s / 60 % 60)

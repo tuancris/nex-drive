@@ -6,6 +6,7 @@ pub mod lang;
 pub mod local;
 mod mail;
 pub mod model;
+mod previews;
 pub mod reader;
 pub mod remote;
 pub mod store;
@@ -13,7 +14,9 @@ pub mod stream;
 mod sync;
 mod transfer;
 pub mod update;
+mod verify;
 
 pub use engine::{Cmd, DocIn, Engine, Event, Hooks, Os, Purpose};
 pub use model::*;
 pub use remote::{Remote, RemoteErr};
+pub use verify::Check;

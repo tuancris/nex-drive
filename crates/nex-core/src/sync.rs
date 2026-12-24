@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 
 const J: &str = "nx1j ";
 const F: &str = "nx1f ";
-const S: &str = "nx1s ";
+pub(crate) const S: &str = "nx1s ";
 const E: &str = "nx1e ";
 /// Write a snapshot after this many new messages, so a new device does not have to read from the beginning.
 const SNAP_EVERY: i64 = 500;
@@ -151,12 +151,17 @@ impl Inner {
         if cursor > start || !entries.is_empty() {
             let me = self.clone();
             let n = msgs.len() as i64;
+            let copies = start == 0
+                || entries.iter().any(|(_, e)| matches!(e, Entry::Journal(j) if j.ops.iter().any(|o| matches!(o, Op::Previews { .. }))));
             let (changed, rejected) =
                 tokio::task::spawn_blocking(move || me.store.apply_log(&entries, cursor)).await??;
             let since = self.store.meta("since_snap")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) + n;
             self.store.set_meta("since_snap", &since.to_string())?;
             if changed || start == 0 {
                 self.changed();
+            }
+            if copies {
+                self.emit(Event::Thumbs);
             }
             if rejected && start > 0 {
                 return Ok(true);
@@ -180,7 +185,7 @@ impl Inner {
         let mut data = Vec::with_capacity(size as usize);
         while (data.len() as u64) < size {
             let off = data.len() as u64;
-            let b = self.call(Kind::Data, || self.remote.read(m.id, off)).await?;
+            let b = self.call(Kind::Down, || self.remote.read(m.id, off)).await?;
             if b.is_empty() {
                 break;
             }

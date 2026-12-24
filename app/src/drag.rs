@@ -333,6 +333,7 @@ mod tests {
         let hooks = Hooks {
             emit: Box::new(|_| {}),
             thumb: Box::new(|_| None),
+            preview: Box::new(|_| None),
             protect: |b| Some(b.to_vec()),
             unprotect: |b| Some(b.to_vec()),
             os: Default::default(),

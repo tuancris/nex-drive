@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 /// Placed in the channel description so other devices recognize the vault even if the channel was renamed.
 const MARK: &str = "nexdrive-vault-v1";
+/// A download request that takes longer is sent a second time on another connection.
+const STALL: std::time::Duration = std::time::Duration::from_secs(8);
 
 #[derive(Clone)]
 struct Loc {
@@ -203,20 +205,29 @@ impl Vault {
         self.locs.lock().get(&msg).cloned().ok_or(RemoteErr::NotFound)
     }
 
-    async fn get(&self, msg: i32, offset: u64, thumb: bool) -> RResult<Option<Vec<u8>>> {
+    async fn get(&self, msg: i32, offset: u64, len: u32, thumb: bool) -> RResult<Option<Vec<u8>>> {
         let mut dc = None;
         let mut fresh = false;
         for _ in 0..4 {
             let l = self.loc(msg, fresh).await?;
             let Some(location) = (if thumb { l.thumb } else { Some(l.file) }) else { return Ok(None) };
             let req = f::upload::GetFile {
-                precise: false,
+                precise: len as u64 != WIRE_CHUNK || offset % WIRE_CHUNK != 0,
                 cdn_supported: false,
                 location,
                 offset: offset as i64,
-                limit: WIRE_CHUNK as i32,
+                limit: len as i32,
             };
-            match self.tg.bulk(dc.unwrap_or(l.dc), &req).await {
+            // A connection sometimes stalls while the others are fine. Ask again on the next one instead of waiting.
+            let (first, second) = (self.tg.bulk(dc.unwrap_or(l.dc), &req), async {
+                tokio::time::sleep(STALL).await;
+                self.tg.bulk(dc.unwrap_or(l.dc), &req).await
+            });
+            let r = tokio::select! {
+                r = first => r,
+                r = second => r,
+            };
+            match r {
                 Ok(enums::upload::File::File(f)) => return Ok(Some(f.bytes)),
                 Ok(_) => return Err(RemoteErr::Other("CDN".into())),
                 // file_reference expired: fetch the message again to get a new one.
@@ -502,10 +513,13 @@ impl Remote for Vault {
     }
 
     async fn read(&self, msg: i32, offset: u64) -> RResult<Vec<u8>> {
-        self.get(msg, offset, false).await?.ok_or(RemoteErr::NotFound)
+        self.get(msg, offset, WIRE_CHUNK as u32, false).await?.ok_or(RemoteErr::NotFound)
+    }
+    async fn read_at(&self, msg: i32, offset: u64, len: u32) -> RResult<Vec<u8>> {
+        self.get(msg, offset, len, false).await?.ok_or(RemoteErr::NotFound)
     }
     async fn thumb(&self, msg: i32) -> RResult<Option<Vec<u8>>> {
-        self.get(msg, 0, true).await
+        self.get(msg, 0, WIRE_CHUNK as u32, true).await
     }
 
     async fn delete(&self, msgs: &[i32]) -> RResult<()> {

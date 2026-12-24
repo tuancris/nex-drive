@@ -58,7 +58,7 @@ fn write_at(f: &File, mut data: &[u8], mut off: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn hash_file(p: PathBuf, open: fn(&Path) -> std::io::Result<File>) -> Result<String> {
+pub(crate) async fn hash_file(p: PathBuf, open: fn(&Path) -> std::io::Result<File>) -> Result<String> {
     tokio::task::spawn_blocking(move || {
         let mut h = blake3::Hasher::new();
         h.update_reader(open(&p)?)?;
@@ -152,6 +152,7 @@ impl Inner {
         {
             self.store.set_tdone(row.id, size)?;
             self.mark_backup(&row)?;
+            self.keep_source(&row, o)?;
             return Ok(()); // this exact file is already in the right place
         }
         if old.is_some() && !row.replace {
@@ -174,6 +175,11 @@ impl Inner {
         };
         if let Some(j) = &thumb {
             self.put_thumb(&row.node, j);
+        }
+        // On a phone the source may be gone as soon as the upload ends. On a PC the packer reads it later.
+        if self.hooks.os.inbox.is_some() && Cat::of(&row.name) == Cat::Image && !self.preview_path(&row.node).exists() {
+            let (me, p, n) = (self.clone(), path.clone(), row.node.clone());
+            tokio::task::spawn_blocking(move || (me.hooks.preview)(&p).map(|j| me.put_preview(&n, &j))).await?;
         }
         let now_ts = now();
         let mut done_bytes = 0;
@@ -265,7 +271,19 @@ impl Inner {
             self.commit(vec![Op::Trash { ids: vec![o], ts: now() }])?;
         }
         self.mark_backup(&row)?;
+        self.keep_source(&row, &row.node)?;
         self.sync_now.notify_one();
+        Ok(())
+    }
+
+    /// Lets the viewer use the file on this device, and queues its small copies.
+    fn keep_source(&self, r: &TRow, id: &str) -> Result<()> {
+        if !self.hooks.os.inbox.as_ref().is_some_and(|d| Path::new(&r.path).starts_with(d)) {
+            self.store.set_source(id, &r.path, r.size, r.mtime)?;
+        }
+        if matches!(Cat::of(&r.name), Cat::Image | Cat::Video | Cat::Doc) {
+            self.store.want_preview(id)?;
+        }
         Ok(())
     }
 
@@ -302,6 +320,7 @@ impl Inner {
         let tmp = part_path(&dest);
         self.fetch_parts(
             &row.node,
+            Kind::Down,
             &tmp,
             state,
             move |d| {
@@ -323,16 +342,22 @@ impl Inner {
     }
 
     /// Downloads a whole file to `dest` without going through the queue (preview, quick open).
-    pub(crate) async fn fetch_to(self: &Arc<Self>, node: &str, dest: &Path, progress: impl Fn(u64)) -> Result<()> {
+    pub(crate) async fn fetch_to(self: &Arc<Self>, node: &str, k: Kind, dest: &Path, progress: impl Fn(u64)) -> Result<()> {
         let tmp = part_path(dest);
-        self.fetch_parts(node, &tmp, None, progress, |_, _| Ok(())).await?;
+        // Which parts are here, so that a picture the user left continues where it stopped.
+        let mut have = tmp.clone().into_os_string();
+        have.push("s");
+        let bits = std::fs::read(&have).ok();
+        self.fetch_parts(node, k, &tmp, bits, progress, |b, _| Ok(std::fs::write(&have, b)?)).await?;
         tokio::fs::rename(&tmp, dest).await?;
+        let _ = std::fs::remove_file(&have);
         Ok(())
     }
 
     async fn fetch_parts(
         self: &Arc<Self>,
         node: &str,
+        k: Kind,
         tmp: &Path,
         bits: Option<Vec<u8>>,
         progress: impl Fn(u64),
@@ -359,7 +384,7 @@ impl Inner {
                 let Some(i) = todo.next() else { break };
                 let (me, info, file) = (self.clone(), info.clone(), file.clone());
                 js.spawn(async move {
-                    let b = me.read_chunk(&info, i as u64).await?;
+                    let b = me.read_chunk(&info, i as u64, k).await?;
                     if b.len() as u64 != len_of(i) {
                         bail!("{}", t("Dữ liệu tải về bị thiếu", "Downloaded data is short"));
                     }
@@ -384,12 +409,12 @@ impl Inner {
     }
 
     /// One decrypted part, numbered continuously across all volumes of the file.
-    pub(crate) async fn read_chunk(&self, f: &FileInfo, idx: u64) -> Result<Vec<u8>> {
+    pub(crate) async fn read_chunk(&self, f: &FileInfo, idx: u64, k: Kind) -> Result<Vec<u8>> {
         let mut i = idx;
         for v in &f.vols {
             let n = v.size.div_ceil(WIRE_CHUNK);
             if i < n {
-                let b = self.call(Kind::Data, || self.remote.read(v.msg, i * WIRE_CHUNK)).await?;
+                let b = self.call(k, || self.remote.read(v.msg, i * WIRE_CHUNK)).await?;
                 return match self.cipher(&f.item.id, f.item.enc)? {
                     Some(c) => c
                         .open(idx, &b)

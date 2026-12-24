@@ -50,6 +50,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -106,6 +107,10 @@ fun Viewer(all: List<Item>, first: Int) {
     val i = Nex.place?.items?.find { it.id == at.id } ?: at
     val media = i.kind in 1..3
     LaunchedEffect(pager.currentPage) { bars = true; zoomed = false }
+    LaunchedEffect(pager.settledPage) {
+        // Have the smaller copies of the neighbors ready.
+        for (n in listOf(pager.settledPage + 1, pager.settledPage - 1)) all.getOrNull(n)?.takeIf { it.kind == 1 }?.let { Nex.send("warm", "id" to it.id) }
+    }
     // White status bar icons on the dark background, whatever the theme.
     val window = LocalActivity.current?.window
     DisposableEffect(window) {
@@ -120,7 +125,7 @@ fun Viewer(all: List<Item>, first: Int) {
             val here = pager.settledPage == n
             Box(Modifier.fillMaxSize(), Alignment.Center) {
                 when (x.kind) {
-                    1 -> Picture(x, { bars = !bars }) { if (here) zoomed = it }
+                    1 -> Picture(x, bars, { bars = !bars }) { if (here) zoomed = it }
                     2, 3 -> Movie(x, here) { bars = it }
                     4 -> Loaded(x) { Pdf(x, it) }
                     5 -> Loaded(x) { Doc(x, it) }
@@ -154,7 +159,8 @@ fun Viewer(all: List<Item>, first: Int) {
 /** Waits for the original file. */
 @Composable
 private fun Loaded(i: Item, content: @Composable (String) -> Unit) {
-    val f = remember(i.id) { Nex.fetch(i.id) }
+    val f = remember(i.id) { Nex.view(i.id, true) }
+    DisposableEffect(i.id) { onDispose { Nex.unview(i.id) } }
     val path = f.path
     val e = f.error
     when {
@@ -163,7 +169,7 @@ private fun Loaded(i: Item, content: @Composable (String) -> Unit) {
         else -> Column(Modifier.width(240.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Pic(iconOf(i), 72.dp)
             Bar(f.progress, Modifier.fillMaxWidth().padding(top = 24.dp))
-            Txt("${human((i.size * f.progress).toLong())} / ${human(i.size)}", Modifier.padding(top = 10.dp), color = Color.White.copy(alpha = 0.7f), size = 13.sp)
+            Txt(if (f.wait > 0) rest(f.wait) else "${human((i.size * f.progress).toLong())} / ${human(i.size)}", Modifier.padding(top = 10.dp), color = Color.White.copy(alpha = 0.7f), size = 13.sp)
         }
     }
 }
@@ -181,8 +187,9 @@ private fun Unknown(i: Item) = Problem(i, "${i.name}\n${t("Loại file này khô
 // ---- pictures ----
 
 @Composable
-private fun Picture(i: Item, tap: () -> Unit, zoom: (Boolean) -> Unit) {
-    val f = remember(i.id) { Nex.fetch(i.id) }
+private fun Picture(i: Item, bars: Boolean, tap: () -> Unit, zoom: (Boolean) -> Unit) {
+    val f = remember(i.id) { Nex.view(i.id, false) }
+    DisposableEffect(i.id) { onDispose { Nex.unview(i.id) } }
     val small = remember(i.id) { Thumbs.of(i.id) }.image
     var bad by remember(i.id) { mutableStateOf(false) }
     val full by produceState<ImageBitmap?>(null, f.path) {
@@ -190,7 +197,14 @@ private fun Picture(i: Item, tap: () -> Unit, zoom: (Boolean) -> Unit) {
         value = withContext(Dispatchers.IO) { runCatching { Pictures.decode(p, 3000, true).asImageBitmap() }.getOrNull() }
         bad = value == null
     }
+    val medium by produceState<ImageBitmap?>(null, f.medium) {
+        val p = f.medium ?: return@produceState
+        value = withContext(Dispatchers.IO) { runCatching { Pictures.decode(p, 2048, true).asImageBitmap() }.getOrNull() }
+    }
     val scale = remember { Animatable(1f) }
+    // Enlarging is when the details of the original matter.
+    val big by remember { derivedStateOf { scale.value > 1.2f } }
+    LaunchedEffect(big) { if (big) Nex.view(i.id, true) }
     var off by remember { mutableStateOf(Offset.Zero) }
     val go = rememberCoroutineScope()
     BoxWithConstraints(Modifier.fillMaxSize(), Alignment.Center) {
@@ -228,12 +242,25 @@ private fun Picture(i: Item, tap: () -> Unit, zoom: (Boolean) -> Unit) {
                 }
             }
             .graphicsLayer { scaleX = scale.value; scaleY = scale.value; translationX = off.x; translationY = off.y }
-        val b = full ?: small
+        val b = full ?: medium ?: small
         if (b != null) Image(b, i.name, m, contentScale = ContentScale.Fit)
         if (full == null) {
             val e = f.error
-            if (e != null || bad) Problem(i, e ?: t("Điện thoại không đọc được định dạng này", "This phone cannot decode this format"))
-            else Bar(f.progress, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 76.dp).width(160.dp), Color.White)
+            val ask = medium != null && !f.full
+            if ((e != null || bad) && medium == null) Problem(i, e ?: t("Điện thoại không đọc được định dạng này", "This phone cannot decode this format"))
+            else if (!ask || bars) Column(
+                Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 76.dp).clip(RoundedCornerShape(18.dp)).background(Ink.copy(alpha = 0.72f))
+                    .clickable(ask || e != null) { Nex.view(i.id, true) }.padding(horizontal = 16.dp, vertical = 9.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Txt(when {
+                    e != null || bad -> t("Không tải được ảnh gốc, chạm để thử lại", "The original could not be loaded. Tap to retry")
+                    ask -> "${t("Xem ảnh gốc", "Load the original")} · ${human(i.size)}"
+                    f.wait > 0 -> rest(f.wait)
+                    else -> "${t("Đang tải ảnh gốc", "Loading the original")} ${(f.progress * 100).toInt()}%"
+                }, color = Color.White, size = 13.sp, lines = 1)
+                if (!ask && e == null && !bad) Bar(f.progress, Modifier.padding(top = 7.dp).width(170.dp), Color.White)
+            }
         }
     }
 }

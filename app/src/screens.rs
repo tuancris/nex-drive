@@ -199,6 +199,8 @@ impl Ui {
     pub fn draw_viewer(&mut self) {
         let Some(v) = &self.viewer else { return };
         let (it, bmp, err, prog, zoom, pan) = (v.item.clone(), v.bmp.clone(), v.err.clone(), v.prog, v.zoom, v.pan);
+        let (full, wait) = (v.full, v.wait);
+        let (has_bmp, failed) = (bmp.is_some(), err.is_some());
         let all = r(0.0, 0.0, self.w, self.h);
         self.g.fill(all, C(0x07090D, 1.0));
         self.on(all, Act::ViewerArea);
@@ -227,13 +229,25 @@ impl Ui {
         if is_doc {
         } else if let Some(b) = bmp {
             let s = unsafe { b.GetSize() };
-            let k = (area.w / s.width).min(area.h / s.height).min(1.0) * zoom;
+            // A smaller copy takes the place that the original will have.
+            let k = (area.w / s.width).min(area.h / s.height).min(if full { 1.0 } else { f32::MAX }) * zoom;
             let (w, h) = (s.width * k, s.height * k);
             self.g.image(&b, r(area.x + (area.w - w) / 2.0 + pan.0, area.y + (area.h - h) / 2.0 + pan.1, w, h), 1.0);
         } else {
             let (cx, cy) = (self.w / 2.0, self.h / 2.0);
             let sub = C(0xFFFFFF, 0.65);
-            if crate::doc::supported(&it) {
+            if it.cat == Cat::Image && err.is_none() {
+                // Blurred but in its final place, until something better arrives.
+                match self.thumb_of(&it) {
+                    Some(b) => {
+                        let s = unsafe { b.GetSize() };
+                        let k = (area.w / s.width).min(area.h / s.height);
+                        let (w, h) = (s.width * k, s.height * k);
+                        self.g.image(&b, r(area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0, w, h), 1.0);
+                    }
+                    None => self.draw_thumb(&it, r(cx - 160.0, cy - 150.0, 320.0, 240.0), 12.0, 60.0),
+                }
+            } else if crate::doc::supported(&it) {
                 self.draw_thumb(&it, r(cx - 160.0, cy - 150.0, 320.0, 240.0), 12.0, 60.0);
                 if let Some(e) = err {
                     self.g.text(&e, r(cx - 300.0, cy + 104.0, 600.0, 26.0), 14.0, Wt::Normal, Al::C, C(0xFF8B93, 1.0));
@@ -255,6 +269,24 @@ impl Ui {
                     Al::C,
                     sub,
                 );
+            }
+        }
+        if it.cat == Cat::Image && !full && (has_bmp || !failed) {
+            let p = prog.0 as f32 / prog.1.max(1) as f32;
+            let s = if failed {
+                t("Không tải được ảnh gốc, đang hiện bản xem nhanh", "The original could not be loaded. This is the quick preview").into()
+            } else if wait > 0 {
+                rest(wait)
+            } else {
+                format!("{} {:.0}% · {} / {}", t("Đang tải ảnh gốc", "Loading the original"), p * 100.0, human(prog.0), human(prog.1))
+            };
+            let w = self.g.width(&s, 12.5, Wt::Normal) + 32.0;
+            let q = r((self.w - w) / 2.0, self.h - 68.0, w, 30.0);
+            self.g.round(q, 15.0, C(0x07090D, 0.86));
+            self.g.text(&s, q, 12.5, Wt::Normal, Al::C, C(0xFFFFFF, 0.92));
+            self.say(q, &s);
+            if !failed {
+                self.g.round(r(q.x + 15.0, q.bottom() - 4.0, ((q.w - 30.0) * p).max(2.0), 2.0), 1.0, self.th.accent);
             }
         }
         self.g.fill(r(0.0, 0.0, self.w, 52.0), C(0x07090D, 0.75));
@@ -448,10 +480,70 @@ impl Ui {
                 }
                 self.button(r(q.right() - 114.0, q.bottom() - 58.0, 90.0, 38.0), None, t("Đóng", "Close"), true, false, Act::CloseModal);
             }
+            Modal::Check(c) => self.check(c),
             Modal::Settings => self.settings(),
         }
         // Actions only run on mouse release, so putting the dialog back is safe.
         self.modal = Some(m);
+    }
+
+    fn check(&mut self, c: &nex_core::Check) {
+        let th = self.th;
+        let bad = c.missing.len() + c.differ.len() + c.gone.len();
+        let q = self.card(540.0, if c.finished && bad + c.unread.len() > 0 { 470.0 } else { 250.0 }, t("So với thư mục trên máy", "Compare with a folder on this PC"));
+        let (x, w) = (q.x + 24.0, q.w - 48.0);
+        self.g.text(&c.path.to_string_lossy(), r(x, q.y + 50.0, w, 22.0), 13.0, Wt::Normal, Al::L, th.sub);
+        let y = q.y + 88.0;
+        let files = |n: usize| format!("{n} {}", t("file", if n == 1 { "file" } else { "files" }));
+        let line = |ui: &mut Ui, s: &str, c: C| {
+            ui.g.para(s, r(x, y, w, 48.0), 15.0, Wt::Semi, Al::L, c);
+            ui.say(r(x, y, w, 48.0), s);
+        };
+        if !c.finished {
+            let s = if c.total == 0 { t("Đang hỏi Telegram…", "Asking Telegram…").into() } else { format!("{} {} / {}", t("Đang so từng byte:", "Comparing every byte:"), human(c.done), human(c.total)) };
+            line(self, &s, th.text);
+            let b = r(x, y + 44.0, w, 5.0);
+            self.g.round(b, 2.5, th.line);
+            self.g.round(r(b.x, b.y, (b.w * c.done as f32 / c.total.max(1) as f32).max(5.0), b.h), 2.5, th.accent);
+        } else if !c.error.is_empty() {
+            line(self, &c.error, th.danger);
+        } else if c.all_there() {
+            line(
+                self,
+                &format!("{} {} ({}) {}", t("Đủ cả", "All"), files(c.ok as usize), human(c.bytes), t("đã nằm trên Telegram, giống hệt bản trên máy.", "are on Telegram and identical to the ones here.")),
+                th.ok,
+            );
+            if c.empty > 0 {
+                let s = format!("{} {}", files(c.empty as usize), t("rỗng (0 byte) không tính, vì Telegram không nhận.", "with 0 bytes not counted: Telegram does not accept them."));
+                self.g.text(&s, r(x, y + 52.0, w, 20.0), 12.5, Wt::Normal, Al::L, th.sub);
+            }
+        } else {
+            line(self, &format!("{} {}, {} {}", t("Đã đủ", "Safe:"), files(c.ok as usize), t("còn thiếu hoặc khác:", "missing or different:"), files(bad + c.unread.len())), th.danger);
+            let area = r(x, y + 40.0, w, q.bottom() - 78.0 - y - 40.0);
+            let rows: Vec<(&str, &String)> = [
+                (t("Chưa tải lên", "Not uploaded"), &c.missing),
+                (t("Khác bản trên máy", "Different"), &c.differ),
+                (t("Mất trên Telegram", "Gone from Telegram"), &c.gone),
+                (t("Không đọc được", "Cannot be read"), &c.unread),
+            ]
+            .into_iter()
+            .flat_map(|(k, v)| v.iter().map(move |n| (k, n)))
+            .collect();
+            self.modal_scroll = self.modal_scroll.min((rows.len() as f32 * 26.0 - area.h).max(0.0));
+            self.push_clip(area);
+            let first = (self.modal_scroll / 26.0) as usize;
+            for (i, (k, n)) in rows.iter().enumerate().skip(first).take((area.h / 26.0) as usize + 2) {
+                let e = r(area.x, area.y + i as f32 * 26.0 - self.modal_scroll, area.w, 26.0);
+                self.g.text(n, r(e.x, e.y, e.w - 150.0, e.h), 13.0, Wt::Normal, Al::L, th.text);
+                self.g.text(k, r(e.right() - 145.0, e.y, 145.0, e.h), 12.0, Wt::Normal, Al::R, th.sub);
+            }
+            self.pop_clip();
+        }
+        let y = q.bottom() - 58.0;
+        self.button(r(q.right() - 114.0, y, 90.0, 38.0), None, t("Đóng", "Close"), bad == 0, false, Act::CloseModal);
+        if c.finished && bad > 0 {
+            self.button(r(q.x + 24.0, y, 220.0, 38.0), Some(UPLOAD), t("Tải lên phần còn thiếu", "Upload what is missing"), true, false, Act::CheckFix);
+        }
     }
 
     fn settings(&mut self) {

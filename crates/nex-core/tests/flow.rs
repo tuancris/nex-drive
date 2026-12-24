@@ -14,7 +14,13 @@ struct Dev {
     ev: std::sync::mpsc::Receiver<Event>,
 }
 fn dev(dir: &Path, r: &Arc<LocalRemote>) -> Dev {
-    dev_on(dir, r, Os { inbox: Some(dir.join("inbox")), ..Default::default() })
+    dev_on(dir, r, Os { inbox: Some(dir.join("inbox")), pack_every: Duration::from_millis(50), ..Default::default() })
+}
+fn small(p: &Path, kind: &str, n: usize) -> Option<Vec<u8>> {
+    let b = std::fs::read(p).ok().filter(|b| b.starts_with(b"PIC"))?;
+    let mut v = vec![0; n];
+    blake3::Hasher::new().update(kind.as_bytes()).update(&b).finalize_xof().fill(&mut v);
+    Some(v)
 }
 fn dev_on(dir: &Path, r: &Arc<LocalRemote>, os: Os) -> Dev {
     let (tx, ev) = std::sync::mpsc::channel();
@@ -23,7 +29,9 @@ fn dev_on(dir: &Path, r: &Arc<LocalRemote>, os: Os) -> Dev {
         emit: Box::new(move |e| {
             let _ = tx.lock().unwrap().send(e);
         }),
-        thumb: Box::new(|_| None),
+        // Stand-ins that depend on the contents. Only files made for these tests have small copies.
+        thumb: Box::new(|p| small(p, "small", 9_000)),
+        preview: Box::new(|p| small(p, "large", 90_000)),
         protect: |b| Some(b.to_vec()),
         unprotect: |b| Some(b.to_vec()),
         os,
@@ -532,4 +540,183 @@ async fn same_name_from_two_folders_gets_a_free_name() {
     a.until("posted", |d| d.root().len() == 4).await;
     a.idle().await;
     assert_eq!(a.root(), ["a (2).txt", "a (3).txt", "a (4).txt", "a.txt"]);
+}
+
+fn picture(dir: &Path, name: &str, n: usize, seed: u8) -> PathBuf {
+    let mut b = data(n, seed);
+    b[..3].copy_from_slice(b"PIC");
+    put(dir, name, &b)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn small_copies_travel_in_encrypted_packs() {
+    let (t, r) = kit(4000);
+    let a = dev(&t.path().join("a"), &r);
+    a.synced().await;
+    a.e.send(Cmd::SetKey("a long password".into()));
+    a.event(|e| matches!(e, Event::KeyReady)).await;
+    let src = t.path().join("Wedding");
+    for i in 0..40 {
+        picture(&src, &format!("p{i:02}.jpg"), 600 << 10, i);
+    }
+    put(&src, "note.txt", b"no copies of this");
+    a.e.send(Cmd::Upload { paths: vec![src.clone()], parent: String::new() });
+    a.until("uploaded", |d| d.ls(View::Photos).len() == 40).await;
+    a.idle().await;
+    let store = |d: &Dev, n: &str| d.e.inner.store.preview(&d.id(n)).unwrap();
+    a.until("packed", |d| (0..40).all(|i| store(d, &format!("p{i:02}.jpg")).is_some())).await;
+    a.synced().await;
+    assert_eq!(a.root(), ["Wedding"], "packs are not files");
+    let packs: Vec<_> = msgs(&r).into_iter().filter(|m| m.1.contains("\"pack\"")).collect();
+    assert!((2..=6).contains(&packs.len()), "{} packs", packs.len());
+    let one = small(&src.join("p07.jpg"), "small", 9_000).unwrap();
+    for p in &packs {
+        let raw = r.read(p.0, 0).await.unwrap();
+        assert!(!raw.windows(32).any(|w| w == &one[..32]), "a small copy is readable on the channel");
+    }
+
+    // Another device gets every thumbnail from a few small reads and no originals.
+    let b = dev(&t.path().join("b"), &r);
+    b.event(|e| matches!(e, Event::NeedKey(false))).await;
+    b.e.send(Cmd::SetKey("a long password".into()));
+    b.until("unlocked", |d| d.ls(View::Photos).len() == 40).await;
+    b.synced().await;
+    r.reads.store(0, Ordering::SeqCst);
+    r.ranges.store(0, Ordering::SeqCst);
+    for i in 0..40 {
+        b.e.send(Cmd::Thumb(b.id(&format!("p{i:02}.jpg"))));
+    }
+    for _ in 0..40 {
+        let Event::Thumb { path: Some(p), .. } = b.event(|e| matches!(e, Event::Thumb { .. })).await else { panic!("no thumbnail") };
+        assert_eq!(std::fs::read(p).unwrap().len(), 9_000);
+    }
+    let id = b.id("p07.jpg");
+    assert_eq!(std::fs::read(t.path().join(format!("b/thumbs/{id}.jpg"))).unwrap(), one);
+    assert_eq!(r.reads.load(Ordering::SeqCst), 0);
+    assert!(r.ranges.load(Ordering::SeqCst) <= 2 * packs.len() as u32, "{:?}", r.ranges);
+
+    // The viewer: a smaller copy is enough at first, the original comes on request.
+    b.e.send(Cmd::View { id: id.clone(), full: false });
+    let Event::Medium { path, .. } = b.event(|e| matches!(e, Event::Medium { .. } | Event::Ready { .. })).await else { panic!() };
+    assert_eq!(std::fs::read(path).unwrap(), small(&src.join("p07.jpg"), "large", 90_000).unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.reads.load(Ordering::SeqCst), 0, "the original was not asked for");
+    b.e.send(Cmd::View { id, full: true });
+    let Event::Ready { path, .. } = b.event(|e| matches!(e, Event::Ready { .. })).await else { panic!() };
+    assert!(std::fs::read(path.unwrap()).unwrap() == std::fs::read(src.join("p07.jpg")).unwrap());
+
+    // Rebuilding keeps the copies, and packs disappear together with their files.
+    b.e.send(Cmd::Rebuild);
+    b.until("rebuilt", |d| d.ls(View::Photos).len() == 40 && store(d, "p31.jpg").is_some()).await;
+    b.synced().await;
+    a.e.send(Cmd::Do(vec![Op::Purge { ids: vec![a.id("Wedding")] }]));
+    a.until("packs deleted", |_| !msgs(&r).iter().any(|m| m.1.contains("\"pack\""))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_the_user_left_continues_later() {
+    let (t, r) = kit(4000);
+    let a = dev(&t.path().join("a"), &r);
+    let p = put(t.path(), "big.jpg", &data(16 * MB, 3));
+    a.e.send(Cmd::Upload { paths: vec![p.clone()], parent: String::new() });
+    a.until("uploaded", |d| d.root().len() == 1).await;
+    a.idle().await;
+    a.synced().await;
+    // Still here unchanged: shown from the disk.
+    let id = a.id("big.jpg");
+    a.e.send(Cmd::View { id: id.clone(), full: true });
+    let Event::Ready { path, .. } = a.event(|e| matches!(e, Event::Ready { .. })).await else { panic!() };
+    assert_eq!(path.unwrap(), p);
+    assert_eq!(r.reads.load(Ordering::SeqCst), 0);
+    // Another program gets a copy, never the user's own file.
+    a.e.send(Cmd::Fetch { id: id.clone(), purpose: Purpose::Open });
+    let Event::Ready { path, .. } = a.event(|e| matches!(e, Event::Ready { .. })).await else { panic!() };
+    assert_ne!(path.unwrap(), p);
+
+    let b = dev(&t.path().join("b"), &r);
+    b.until("b has it", |d| d.root().len() == 1).await;
+    r.reads.store(0, Ordering::SeqCst);
+    r.delay_ms.store(120, Ordering::Relaxed);
+    b.e.send(Cmd::View { id: id.clone(), full: true });
+    b.until("some parts", |_| r.reads.load(Ordering::SeqCst) >= 12).await;
+    b.e.send(Cmd::Unview(id.clone()));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let n = r.reads.load(Ordering::SeqCst);
+    assert!(n < 30, "the download went on: {n}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r.reads.load(Ordering::SeqCst), n);
+    b.e.send(Cmd::View { id, full: true });
+    let Event::Ready { path, .. } = b.event(|e| matches!(e, Event::Ready { .. })).await else { panic!() };
+    assert!(std::fs::read(path.unwrap()).unwrap() == data(16 * MB, 3));
+    let all = r.reads.load(Ordering::SeqCst);
+    assert!(all <= 32 + 9, "parts were loaded twice: {all}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_finds_what_is_missing_and_completes_it() {
+    let (t, r) = kit(4000);
+    let a = dev(&t.path().join("a"), &r);
+    let src = t.path().join("Album");
+    for i in 0..6 {
+        put(&src, &format!("day {}/f{i}.bin", i % 2), &data(100_000 + i, i as u8));
+    }
+    a.e.send(Cmd::Upload { paths: vec![src.clone()], parent: String::new() });
+    a.until("uploaded", |d| d.ls(View::Recent).len() == 6).await;
+    a.idle().await;
+    a.synced().await;
+    let folder = a.id("Album");
+    let check = async || {
+        a.e.send(Cmd::Check { folder: folder.clone(), path: src.clone() });
+        let Event::Check(c) = a.event(|e| matches!(e, Event::Check(c) if c.finished)).await else { panic!() };
+        c
+    };
+    let c = check().await;
+    assert!(c.all_there(), "{c:?}");
+    assert_eq!((c.ok, c.done), (6, c.total));
+
+    put(&src, "day 0/new.bin", b"new");
+    put(&src, "day 1/empty.txt", b"");
+    put(&src, "day 0/f0.bin", b"edited");
+    let gone = a.e.inner.store.file(&a.id("f1.bin")).unwrap().unwrap().vols[0].msg;
+    r.delete(&[gone]).await.unwrap();
+    let c = check().await;
+    assert!(!c.all_there());
+    assert_eq!((c.ok, c.empty), (4, 1), "{c:?}");
+    assert_eq!((&c.missing[..], &c.differ[..], &c.gone[..]), (&["day 0/new.bin".into()][..], &["day 0/f0.bin".into()][..], &["day 1/f1.bin".into()][..]));
+
+    a.e.send(Cmd::Complete(Box::new(c)));
+    a.until("completed", |d| d.ls(View::Recent).len() == 8).await;
+    a.idle().await;
+    a.synced().await;
+    let c = check().await;
+    assert!(c.all_there(), "{c:?}");
+    assert_eq!(c.ok, 7);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_wait_survives_a_restart() {
+    let (t, r) = kit(4000);
+    let da = t.path().join("a");
+    let a = dev(&da, &r);
+    a.synced().await;
+    r.flood_secs.store(1200, Ordering::Relaxed);
+    r.flood_sends.store(1, Ordering::SeqCst);
+    a.e.send(Cmd::Upload { paths: many(t.path(), 1), parent: String::new() });
+    let long = |e: &Event| matches!(e, Event::Transfers(l) if l.flood_secs > 1100);
+    a.event(long).await;
+    drop(a);
+    let a = dev(&da, &r);
+    a.event(long).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(files_on(&r), 0, "asked again before the time was up");
+}
+
+#[test]
+fn older_versions_skip_new_operations() {
+    let j: Journal = serde_json::from_str(r#"{"j":"x","ops":[{"o":"future","msg":1,"items":[["a",1,2,3,4]]},{"o":"st","ids":["a"],"on":true}]}"#).unwrap();
+    assert_eq!(j.ops[0], Op::Unknown);
+    let p = Op::Previews { msg: 7, enc: true, items: vec![Prev("abc".into(), 1, 2, 3, 4)] };
+    let s = serde_json::to_string(&p).unwrap();
+    assert_eq!(s, r#"{"o":"pv","msg":7,"enc":true,"items":[["abc",1,2,3,4]]}"#);
+    assert_eq!(serde_json::from_str::<Op>(&s).unwrap(), p);
 }

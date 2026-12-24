@@ -103,6 +103,10 @@ fun human(n: Long): String {
 fun date(s: Long): String = DateFormat.getDateInstance(DateFormat.MEDIUM, if (Nex.english) Locale.ENGLISH else Locale("vi")).format(Date(s * 1000))
 
 /** Date and time of day. */
+/** Telegram wants a pause of this many seconds. */
+fun rest(s: Long): String =
+    if (s < 60) "${t("Telegram cho nghỉ", "Telegram asked for a break of")} ${s}s"
+    else "${t("Telegram cho nghỉ, tự chạy tiếp lúc", "Telegram break, continues at")} ${SimpleDateFormat("HH:mm", Locale.ENGLISH).format(Date(System.currentTimeMillis() + s * 1000))}"
 fun stamp(s: Long): String = SimpleDateFormat(if (Nex.english) "d MMM yyyy, HH:mm" else "dd/MM/yyyy HH:mm", Locale.ENGLISH).format(Date(s * 1000))
 
 fun iconOf(i: Item) = iconOf(i.cat, i.name)

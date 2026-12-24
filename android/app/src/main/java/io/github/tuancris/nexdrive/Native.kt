@@ -56,6 +56,8 @@ object Native {
 
     @JvmStatic fun thumb(path: String): ByteArray? = runCatching { Pictures.thumbnail(path) }.getOrNull()
 
+    @JvmStatic fun preview(path: String): ByteArray? = runCatching { Pictures.preview(path) }.getOrNull()
+
     @JvmStatic fun openFd(uri: String): Int =
         runCatching { NexApp.it.contentResolver.openFileDescriptor(Uri.parse(uri), "r")?.let(ParcelFileDescriptor::detachFd) }.getOrNull() ?: -1
 

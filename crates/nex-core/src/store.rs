@@ -34,6 +34,11 @@ CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY AUTOINCREMENT, path TE
   last INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS backup_files(backup INTEGER NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL,
   mtime INTEGER NOT NULL, PRIMARY KEY(backup, path)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS previews(node TEXT PRIMARY KEY, msg INTEGER NOT NULL, enc INTEGER NOT NULL,
+  toff INTEGER NOT NULL, tlen INTEGER NOT NULL, poff INTEGER NOT NULL, plen INTEGER NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS previews_msg ON previews(msg);
+CREATE TABLE IF NOT EXISTS sources(node TEXT PRIMARY KEY, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS prev_todo(node TEXT PRIMARY KEY) WITHOUT ROWID;
 PRAGMA user_version = 1;
 ";
 
@@ -43,6 +48,8 @@ const DEAD: &str = "WITH RECURSIVE dead(id) AS (SELECT id FROM nodes WHERE trash
 const COLS: &str = "n.id, n.parent, n.cat, n.name, n.size, n.mtime, n.created, n.starred, n.trashed, n.enc";
 /// Hides multi-part files whose parts are not all on the channel yet (upload in progress).
 const WHOLE: &str = "(n.vols <= 1 OR (SELECT COUNT(*) FROM vols v WHERE v.node = n.id) = n.vols)";
+/// Every part has a known message.
+const READY: &str = "n.vols > 0 AND (SELECT COUNT(*) FROM vols v WHERE v.node = n.id) = n.vols";
 const MAX_DEPTH: usize = 256;
 
 pub struct Store(Mutex<Connection>);
@@ -69,6 +76,9 @@ pub struct Snapshot {
     pub nodes: Vec<SnapNode>,
     pub albums: Vec<(Id, String, i64)>,
     pub items: Vec<(Id, Id)>,
+    /// Missing in snapshots written before 0.4.3.
+    #[serde(default)]
+    pub previews: Vec<(i32, bool, Prev)>,
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +200,18 @@ fn apply(c: &Connection, op: &Op) -> rusqlite::Result<bool> {
                     c.execute("INSERT OR IGNORE INTO doomed SELECT msg FROM vols WHERE node = ?1", [&id])?;
                     c.execute("DELETE FROM vols WHERE node = ?1", [&id])?;
                     c.execute("DELETE FROM album_items WHERE node = ?1", [&id])?;
+                    let pack: Option<i32> = c.query_row("SELECT msg FROM previews WHERE node = ?1", [&id], |r| r.get(0)).optional()?;
+                    if let Some(m) = pack {
+                        c.execute("DELETE FROM previews WHERE node = ?1", [&id])?;
+                        // The pack goes with its last file.
+                        c.execute(
+                            "INSERT OR IGNORE INTO doomed SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM previews WHERE msg = ?1)
+                             AND NOT EXISTS(SELECT 1 FROM vols WHERE msg = ?1)",
+                            [m],
+                        )?;
+                    }
+                    c.execute("DELETE FROM prev_todo WHERE node = ?1", [&id])?;
+                    c.execute("DELETE FROM sources WHERE node = ?1", [&id])?;
                     c.execute("DELETE FROM nodes WHERE id = ?1", [&id])?;
                 }
             }
@@ -218,9 +240,22 @@ fn apply(c: &Connection, op: &Op) -> rusqlite::Result<bool> {
             // The first key in the journal wins; otherwise two devices enabling it at once would end up with different keys.
             c.execute("INSERT OR IGNORE INTO meta VALUES('key', ?1)", [serde_json::to_string(k).unwrap()])?;
         }
+        Op::Previews { msg, enc, items } => {
+            for p in items {
+                put_preview(c, *msg, *enc, p)?;
+            }
+        }
         Op::Unknown => {}
     }
     Ok(rejected)
+}
+
+fn put_preview(c: &Connection, msg: i32, enc: bool, p: &Prev) -> rusqlite::Result<()> {
+    c.prepare_cached(
+        "INSERT OR REPLACE INTO previews SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE EXISTS(SELECT 1 FROM nodes WHERE id = ?1)",
+    )?
+    .execute(params![p.0, msg, enc, p.1, p.2, p.3, p.4])?;
+    Ok(())
 }
 
 fn apply_file(c: &Connection, m: &FileMeta, msg: i32, wire: u64) -> rusqlite::Result<()> {
@@ -253,6 +288,13 @@ impl Store {
             c.execute_batch("ALTER TABLE transfers ADD COLUMN at INTEGER NOT NULL DEFAULT 0")?;
         }
         c.execute("UPDATE transfers SET state = 0 WHERE state = 1", [])?;
+        // Up to 0.4.2 only the transfer list knew where a file came from, and files had no small copies.
+        if c.execute("INSERT OR IGNORE INTO meta VALUES('sources', '1')", [])? > 0 {
+            c.execute_batch(
+                "INSERT OR REPLACE INTO sources SELECT node,path,size,mtime FROM transfers WHERE up = 1 AND state = 3 AND node <> '';
+                 INSERT OR IGNORE INTO prev_todo SELECT node FROM transfers WHERE up = 1 AND state = 3 AND node <> '';",
+            )?;
+        }
         Ok(Store(Mutex::new(c)))
     }
 
@@ -377,7 +419,7 @@ impl Store {
         let mut c = self.0.lock();
         let tx = c.transaction()?;
         tx.execute_batch(
-            "DELETE FROM nodes; DELETE FROM vols; DELETE FROM albums; DELETE FROM album_items;
+            "DELETE FROM nodes; DELETE FROM vols; DELETE FROM albums; DELETE FROM album_items; DELETE FROM previews;
              DELETE FROM meta WHERE k IN ('cursor','key','since_snap');",
         )?;
         tx.commit()?;
@@ -422,7 +464,11 @@ impl Store {
             .prepare("SELECT album,node FROM album_items")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        Ok(Snapshot { nodes, albums, items })
+        let previews = c
+            .prepare("SELECT msg,enc,node,toff,tlen,poff,plen FROM previews")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, Prev(r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))))?
+            .collect::<Result<_, _>>()?;
+        Ok(Snapshot { nodes, albums, items, previews })
     }
 
     pub fn import(&self, s: &Snapshot) -> Result<()> {
@@ -444,6 +490,9 @@ impl Store {
         }
         for a in &s.items {
             tx.execute("INSERT OR IGNORE INTO album_items VALUES(?1,?2)", params![a.0, a.1])?;
+        }
+        for (msg, enc, p) in &s.previews {
+            put_preview(&tx, *msg, *enc, p)?;
         }
         tx.commit()?;
         Ok(())
@@ -680,6 +729,10 @@ impl Store {
         }
         Ok(r)
     }
+    /// Is anything being uploaded or about to be?
+    pub fn uploading(&self) -> Result<bool> {
+        Ok(self.0.lock().query_row("SELECT EXISTS(SELECT 1 FROM transfers WHERE up = 1 AND state IN (0, 1))", [], |r| r.get(0))?)
+    }
     pub fn save_transfer(&self, t: &TRow) -> Result<()> {
         self.0.lock().execute(
             "UPDATE transfers SET node=?2, name=?3, size=?4, mtime=?5, hash=?6, enc=?7 WHERE id = ?1",
@@ -779,6 +832,65 @@ impl Store {
         let c = self.0.lock();
         c.execute("INSERT OR IGNORE INTO doomed SELECT msg FROM tparts WHERE transfer = ?1 AND msg > 0", [t])?;
         c.execute("DELETE FROM tparts WHERE transfer = ?1", [t])?;
+        Ok(())
+    }
+
+    // ---- small copies ----
+
+    pub fn preview(&self, id: &str) -> Result<Option<(i32, bool, Prev)>> {
+        Ok(self.previews("node = ?1", &id)?.pop())
+    }
+    /// Everything in one pack.
+    pub fn pack(&self, msg: i32) -> Result<Vec<(i32, bool, Prev)>> {
+        self.previews("msg = ?1", &msg)
+    }
+    fn previews(&self, cond: &str, p: &dyn rusqlite::ToSql) -> Result<Vec<(i32, bool, Prev)>> {
+        let c = self.0.lock();
+        Ok(c.prepare_cached(&format!("SELECT msg,enc,node,toff,tlen,poff,plen FROM previews WHERE {cond}"))?
+            .query_map([p], |r| Ok((r.get(0)?, r.get(1)?, Prev(r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))))?
+            .collect::<Result<_, _>>()?)
+    }
+    /// Remembers the file on this device that `id` was uploaded from.
+    pub fn set_source(&self, id: &str, path: &str, size: u64, mtime: i64) -> Result<()> {
+        self.0.lock().execute("INSERT OR REPLACE INTO sources VALUES(?1,?2,?3,?4)", params![id, path, size as i64, mtime])?;
+        Ok(())
+    }
+    /// (path, size, modification time) at the time of the upload.
+    pub fn source(&self, id: &str) -> Result<Option<(String, u64, i64)>> {
+        let c = self.0.lock();
+        let r = c.query_row("SELECT path,size,mtime FROM sources WHERE node = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
+        });
+        Ok(r.optional()?)
+    }
+    /// Queues a file for the next pack, unless it already has small copies.
+    pub fn want_preview(&self, id: &str) -> Result<()> {
+        self.0.lock().execute(
+            "INSERT OR IGNORE INTO prev_todo SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM previews WHERE node = ?1)",
+            [id],
+        )?;
+        Ok(())
+    }
+    pub fn preview_todo(&self, max: usize) -> Result<Vec<Id>> {
+        let c = self.0.lock();
+        Ok(c.prepare_cached(
+            &format!("SELECT t.node FROM prev_todo t JOIN nodes n ON n.id = t.node WHERE {READY} ORDER BY n.created, n.name, t.node LIMIT ?1"),
+        )?
+        .query_map([max as i64], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+    }
+    pub fn preview_left(&self) -> Result<u32> {
+        Ok(self.0.lock().query_row(
+            &format!("SELECT COUNT(*) FROM prev_todo t JOIN nodes n ON n.id = t.node WHERE {READY}"),
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn preview_done(&self, ids: &[Id]) -> Result<()> {
+        let c = self.0.lock();
+        for id in ids {
+            c.prepare_cached("DELETE FROM prev_todo WHERE node = ?1")?.execute([id])?;
+        }
         Ok(())
     }
 

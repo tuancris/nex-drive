@@ -32,6 +32,10 @@ object Pictures {
         return ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 82, it) }.toByteArray()
     }
 
+    /** JPEG that fills a screen, uploaded in packs so that looking through photos does not need the originals. */
+    fun preview(path: String): ByteArray =
+        ByteArrayOutputStream().also { decode(path, 1600, false).compress(Bitmap.CompressFormat.JPEG, 80, it) }.toByteArray()
+
     private fun picture(path: String) = runCatching { decode(path, SIDE, false) }.getOrNull()
 
     private fun video(path: String): Bitmap? = runCatching {
@@ -94,6 +98,11 @@ object Thumbs {
             val b = runCatching { Pictures.decode(path, 480, true).asImageBitmap() }.getOrNull() ?: return@execute
             NexApp.main.post { cache[id]?.image = b }
         }
+    }
+
+    /** Thumbnails that were missing may exist now. Pictures on screen hold on to their entry, so ask again for those. */
+    fun again() {
+        for ((id, h) in cache.snapshot()) if (h.asked && h.image == null) Nex.send("thumb", "id" to id)
     }
 
     fun clear() = cache.evictAll()

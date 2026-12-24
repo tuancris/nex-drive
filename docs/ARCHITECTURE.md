@@ -1,6 +1,6 @@
 # NexDrive architecture
 
-Status: implemented as described here, 2026-12-22. Sign-in works with a real Telegram account. Items marked **needs testing** have not been verified yet.
+Status: implemented as described here, 2026-12-24. Sign-in works with a real Telegram account. Items marked **needs testing** have not been verified yet.
 
 ## 1. Sign-in
 
@@ -15,13 +15,14 @@ Status: implemented as described here, 2026-12-22. Sign-in works with a real Tel
 
 One vault = one private channel. Folders are NexDrive data, not Telegram channels.
 
-The channel contains three kinds of messages:
+The channel contains four kinds of messages:
 
 | Kind | Contents |
 |---|---|
 | Object | A file with a small caption: format version, UUID, original name, folder UUID at upload time, part index |
 | Journal | Append-only batches of operations: create/rename/move/star/delete |
 | Snapshot | A compressed copy of the whole folder tree, written periodically so the journal does not have to be read from the start |
+| Preview pack | Small copies of up to 36 pictures in one file, see section 3 |
 
 - The local SQLite database is a projection for fast reads. On a new PC, NexDrive reads the latest snapshot and then replays the journal.
 - If both the snapshots and the journal are lost, scanning captions still recovers the files, their names and their original folders.
@@ -44,8 +45,23 @@ The channel contains three kinds of messages:
 - A bitmap of finished parts is stored in SQLite. Telegram keeps unfinished parts for only a few minutes to a few hours; after that, the upload starts over.
 - Resuming requires checking that the source file has not changed.
 - Downloads go to a temporary file, which is renamed only after its size and BLAKE3 hash are verified.
-- Flood waits are persisted and still apply after the app restarts.
+- Uploading, posting, downloading and the viewer wait separately, so a pause for uploads does not stop a picture from opening. All these waits are persisted and still apply after the app restarts. After a posting wait of a minute or more, posting is spaced out for a while.
+- A download request without an answer after 8 seconds is sent again over another connection.
+- An interrupted download keeps its finished parts in a sidecar file and continues from there.
 - Expired media references are fetched again from the message ID.
+
+### Quick previews
+
+- Each picture gets a thumbnail and a copy of at most 1600 px. They are collected into a pack of up to 36 pictures or 12 MB, posted as `nexdrive-previews.bin`, so 1,500 pictures cost about 42 messages instead of 1,500.
+- A pack holds all thumbnails first and the larger copies after them. A grid reads one small range for many pictures; the viewer reads only the copy it shows.
+- For encrypted files each copy is sealed on its own with the vault key and tied to its file ID.
+- The journal records the position of each copy. The caption is `nx1s {"pack":1}`, which versions before 0.4.3 ignore, and they skip the journal entry as unknown.
+- Pictures uploaded by older versions get their previews afterwards from the PC that still has the source files. A pack is deleted with its last file.
+- The viewer shows thumbnail, then the 1600 px copy, then the original. Leaving a picture stops its download. If the source file is still on the PC with the same size and time, the original is read from there.
+
+### Folder check
+
+Compares the BLAKE3 hash of every file in a local folder with the vault and confirms that the messages still exist in the channel. It does not download the files again. Missing files can be uploaded from the result.
 
 ## 4. Threads and UI
 
@@ -60,7 +76,7 @@ nex-core ── tokio runtime ── nex-telegram ── Telegram
 
 - The UI thread never touches the network or decodes images. Its only SQLite access is the path shown in the Details dialog.
 - Lists and grids draw only what is visible.
-- Keyboard input, per-monitor DPI and light/dark themes are supported. **There is no UI Automation yet**, so screen readers do not work.
+- Keyboard input, per-monitor DPI and light/dark themes are supported. Screen readers are covered below.
 
 ## 5. Directory layout
 

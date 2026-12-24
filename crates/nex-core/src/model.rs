@@ -55,10 +55,18 @@ pub enum Op {
     AlbumItems { id: Id, ids: Vec<Id>, on: bool },
     #[serde(rename = "key")]
     Key(KeyInfo),
+    /// Message `msg` holds small copies of these files, sealed with the vault key if `enc`. See [`crate::previews`].
+    #[serde(rename = "pv")]
+    Previews { msg: i32, enc: bool, items: Vec<Prev> },
     /// An operation from a newer version: skipped instead of breaking the whole journal.
     #[serde(other)]
     Unknown,
 }
+
+/// Where the small copies of one file are inside a pack: (file, offset and length of the thumbnail, offset and
+/// length of the larger copy). A length of 0 means there is none.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Prev(pub Id, pub u32, pub u32, pub u32, pub u32);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct KeyInfo {

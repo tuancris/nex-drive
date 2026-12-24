@@ -88,6 +88,7 @@ impl Inner {
                 .await;
             }
             self.ready(Kind::Send).await;
+            self.pace().await;
             // The parent folder must be in the journal before the file, so other devices always see the parent first.
             let pushed = self.push().await;
             let group = m.take();
@@ -105,6 +106,7 @@ impl Inner {
             match self.once(Kind::Send, self.remote.send_group(&outs)).await {
                 Ok(ids) => {
                     tries = 0;
+                    self.sent(group.len() as u64);
                     for (l, id) in group.into_iter().zip(ids) {
                         let _ = l.reply.send(Ok(id));
                     }

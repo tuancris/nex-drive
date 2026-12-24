@@ -24,6 +24,7 @@ const DEMO: i64 = 0;
 pub struct Sys {
     pub emit: fn(&str),
     pub thumb: fn(&Path) -> Option<Vec<u8>>,
+    pub preview: fn(&Path) -> Option<Vec<u8>>,
     pub protect: fn(&[u8]) -> Option<Vec<u8>>,
     pub unprotect: fn(&[u8]) -> Option<Vec<u8>>,
     pub open: fn(&Path) -> std::io::Result<std::fs::File>,
@@ -97,6 +98,10 @@ enum In {
     Upload { parent: Id, docs: Vec<(String, String, u64, Vec<String>)> },
     Download { ids: Vec<Id>, dir: String },
     Fetch { id: Id, preview: bool },
+    /// Pictures: a smaller copy, and the original too if `full`.
+    View { id: Id, full: bool },
+    Unview { id: Id },
+    Warm { id: Id },
     Thumb { id: Id },
     Stream { id: Id },
     Pause { id: Option<i64> },
@@ -246,9 +251,10 @@ impl App {
                 }
             }),
             thumb: Box::new(sys.thumb),
+            preview: Box::new(sys.preview),
             protect: sys.protect,
             unprotect: sys.unprotect,
-            os: Os { open: sys.open, stat: sys.stat, tree: sys.tree, inbox: Some(self.0.root.join("inbox")), cache_limit: 512 << 20, may_backup: sys.may_backup },
+            os: Os { open: sys.open, stat: sys.stat, tree: sys.tree, inbox: Some(self.0.root.join("inbox")), cache_limit: 512 << 20, may_backup: sys.may_backup, may_pack: sys.may_backup, ..Os::default() },
         }
     }
     fn protect(&self) -> Protect {
@@ -461,7 +467,7 @@ impl App {
                 json!({ "e": "list", "seq": seq, "items": items.iter().map(item).collect::<Vec<_>>(), "crumbs": crumbs })
             }
             Event::Folders(f) => json!({ "e": "folders", "items": f.iter().map(item).collect::<Vec<_>>() }),
-            Event::Side { albums, stats, backups, encrypted } => json!({
+            Event::Side { albums, stats, backups, encrypted, .. } => json!({
                 "e": "side", "albums": albums.iter().map(|a| json!([a.id, a.name, a.count])).collect::<Vec<_>>(),
                 "files": stats.files, "bytes": stats.bytes, "cats": stats.by_cat, "encrypted": encrypted,
                 "backups": backups.iter().map(|b| json!([b.id, b.path, b.last])).collect::<Vec<_>>(),
@@ -479,7 +485,11 @@ impl App {
                 let (path, error) = match path { Ok(p) => (Some(p), None), Err(e) => (None, Some(e)) };
                 json!({ "e": "ready", "id": id, "preview": purpose == Purpose::Preview, "path": path, "error": error })
             }
-            Event::Progress { id, done, total } => json!({ "e": "progress", "id": id, "done": done, "total": total }),
+            Event::Progress { id, done, total, wait } => json!({ "e": "progress", "id": id, "done": done, "total": total, "wait": wait }),
+            Event::Medium { id, path } => json!({ "e": "medium", "id": id, "path": path }),
+            Event::Thumbs => json!({ "e": "thumbs" }),
+            // Only the Windows app compares folders.
+            Event::Check(_) => return,
             Event::StreamUrl(u) => json!({ "e": "stream", "url": u }),
             Event::Saved(p) => json!({ "e": "saved", "path": p }),
             Event::Sync { busy, error } => json!({ "e": "sync", "busy": busy, "error": error }),
@@ -632,6 +642,9 @@ impl App {
                 Cmd::Download { ids, dir: dir.into() }
             }
             In::Fetch { id, preview } => Cmd::Fetch { id, purpose: if preview { Purpose::Preview } else { Purpose::Open } },
+            In::View { id, full } => Cmd::View { id, full },
+            In::Unview { id } => Cmd::Unview(id),
+            In::Warm { id } => Cmd::Warm(id),
             In::Thumb { id } => Cmd::Thumb(id),
             In::Stream { id } => Cmd::Stream(id),
             In::Pause { id } => Cmd::Pause(id),

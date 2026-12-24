@@ -371,6 +371,10 @@ pub fn downloads() -> Option<PathBuf> {
 }
 
 pub fn pick(h: HWND, folder: bool) -> Vec<PathBuf> {
+    #[cfg(debug_assertions)] // lets tests on a hidden desktop choose without the system dialog
+    if let Some(p) = std::env::var_os("NEXDRIVE_PICK") {
+        return vec![p.into()];
+    }
     let run = || -> Result<Vec<PathBuf>> {
         unsafe {
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;

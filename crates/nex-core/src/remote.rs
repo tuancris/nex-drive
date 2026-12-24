@@ -83,6 +83,8 @@ pub trait Remote: Send + Sync + 'static {
     async fn send_group(&self, items: &[Outgoing]) -> RResult<Vec<Option<i32>>>;
     /// `offset` is a multiple of 512 KiB; returns at most 512 KiB.
     async fn read(&self, msg: i32, offset: u64) -> RResult<Vec<u8>>;
+    /// `offset` and `len` are multiples of 1 KiB, `len` is at most 512 KiB, and the range stays inside one MiB.
+    async fn read_at(&self, msg: i32, offset: u64, len: u32) -> RResult<Vec<u8>>;
     async fn thumb(&self, msg: i32) -> RResult<Option<Vec<u8>>>;
     async fn delete(&self, msgs: &[i32]) -> RResult<()>;
     /// Maximum number of 512 KiB parts in one file.

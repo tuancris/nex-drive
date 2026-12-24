@@ -230,7 +230,7 @@ private fun MiniBar() {
         Row(Modifier.padding(horizontal = 18.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
             Ico(R.drawable.i_cloud_bidirectional, tint = th.accent, size = 20.dp)
             Spacer(Modifier.width(12.dp))
-            val s = if (v.flood > 0) "${t("Telegram bắt chờ", "Telegram asked to wait")} ${v.flood}s"
+            val s = if (v.flood > 0) rest(v.flood)
             else "${t("Đang truyền", "Transferring")} $left ${t("file", if (left == 1) "file" else "files")} · ${human(v.rows.sumOf { it.speed })}/s"
             Txt(s, Modifier.weight(1f), size = 13.sp, lines = 1, weight = FontWeight.Medium)
             Ico(R.drawable.i_chevron_right, tint = th.sub, size = 18.dp)

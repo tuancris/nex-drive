@@ -55,6 +55,13 @@ class Fetch {
     var progress by mutableFloatStateOf(0f)
     var path by mutableStateOf<String?>(null)
     var error by mutableStateOf<String?>(null)
+    /** A smaller copy of a picture. */
+    var medium by mutableStateOf<String?>(null)
+    /** Seconds until Telegram lets the download go on. */
+    var wait by mutableLongStateOf(0)
+    /** The original was asked for, not only the smaller copy. */
+    var full by mutableStateOf(false)
+    var asked = false
 }
 
 class Login {
@@ -237,9 +244,23 @@ object Nex {
         sel.clear()
     }
 
-    fun fetch(id: String): Fetch = fetches[id]?.takeIf { it.error == null && (it.path == null || File(it.path!!).exists()) } ?: Fetch().also {
-        fetches[id] = it
-        send("fetch", "id" to id, "preview" to true)
+    /** Loads a file for the viewer. For pictures that have a smaller copy, that is enough unless `full`. */
+    fun view(id: String, full: Boolean): Fetch {
+        val f = fetches[id]?.takeIf { it.error == null && (it.path == null || File(it.path!!).exists()) } ?: Fetch().also { fetches[id] = it }
+        if (f.path == null && (!f.asked || full && !f.full)) {
+            f.asked = true
+            f.full = f.full || full
+            send("view", "id" to id, "full" to f.full)
+        }
+        return f
+    }
+    /** The viewer moved on. The core keeps what has arrived and continues there next time. */
+    fun unview(id: String) {
+        val f = fetches[id]?.takeIf { it.path == null } ?: return
+        f.asked = false
+        f.full = false
+        f.wait = 0
+        send("unview", "id" to id)
     }
 
     // ---- events ----
@@ -303,7 +324,14 @@ object Nex {
                     it.path = o.str("path")
                 }
             })
-            "progress" -> ({ fetches[o.getString("id")]?.progress = (o.getLong("done").toDouble() / o.getLong("total").coerceAtLeast(1)).toFloat() })
+            "progress" -> ({
+                fetches[o.getString("id")]?.let {
+                    it.progress = (o.getLong("done").toDouble() / o.getLong("total").coerceAtLeast(1)).toFloat()
+                    it.wait = o.getLong("wait")
+                }
+            })
+            "medium" -> ({ fetches[o.getString("id")]?.medium = o.str("path") })
+            "thumbs" -> ({ if (who == current) Thumbs.again() })
             "stream" -> {
                 val u = o.getString("url");
                 { streams[u.split('/')[4]] = u }

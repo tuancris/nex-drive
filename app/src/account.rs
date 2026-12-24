@@ -22,6 +22,8 @@ pub enum Msg {
     Core(Event),
     Thumb(Id, Option<Pixels>),
     Preview(Id, Result<Doc, String>),
+    /// A smaller copy of the picture on screen, until the original is here.
+    Medium(Id, Option<Pixels>),
     /// A page of the PDF on screen: number and width in pixels.
     Page(Id, usize, u32, Option<Pixels>),
     Connecting,
@@ -185,6 +187,7 @@ fn hooks(post: Post) -> Hooks {
                 let px = path.and_then(|p| media::decode(&p, 320));
                 post.send(Msg::Thumb(id, px));
             }
+            Event::Medium { id, path } => post.send(Msg::Medium(id, media::decode(&path, 2048))),
             Event::Ready { id, purpose: Purpose::Preview, path } => {
                 let post = post.clone();
                 let read = move || {
@@ -203,6 +206,7 @@ fn hooks(post: Post) -> Hooks {
             e => post.send(Msg::Core(e)),
         }),
         thumb: Box::new(media::thumbnail),
+        preview: Box::new(media::preview),
         protect: media::protect,
         unprotect: media::unprotect,
         os: Default::default(),
