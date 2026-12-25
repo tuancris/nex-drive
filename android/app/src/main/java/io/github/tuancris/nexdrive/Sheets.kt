@@ -48,6 +48,10 @@ sealed interface Dialog {
     class Info(val i: Item) : Dialog
     class AlbumMenu(val id: String, val name: String) : Dialog
     class Send(val i: Item, val share: Boolean) : Dialog
+    class NewShare(val ids: List<String>, val name: String) : Dialog
+    class Shared(val id: String) : Dialog
+    class OpenLink(val link: String) : Dialog
+    class SharePass(val link: String, val wrong: Boolean) : Dialog
 }
 
 fun askPurge(ids: List<String>) {
@@ -74,7 +78,7 @@ private fun close() {
 }
 
 @Composable
-private fun Title(s: String) = Txt(s, Modifier.padding(horizontal = 20.dp, vertical = 8.dp), size = 18.sp, weight = FontWeight.Bold)
+fun Title(s: String) = Txt(s, Modifier.padding(horizontal = 20.dp, vertical = 8.dp), size = 18.sp, weight = FontWeight.Bold)
 
 @Composable
 fun AddSheet(pick: (Array<String>) -> Unit, tree: () -> Unit) = Sheet(::close) {
@@ -116,9 +120,16 @@ fun ItemSheet(i: Item) = Sheet(::close, true) {
         return@Sheet
     }
     MenuRow(R.drawable.i_arrow_download, t("Tải xuống", "Download")) { close(); save(one) }
+    val guest = Nex.guest != null
+    if (guest) MenuRow(R.drawable.i_upload, t("Lưu vào kho của tôi", "Save to my library")) { close(); Nex.keep(one) }
+    else MenuRow(R.drawable.i_share_android_f, t("Chia sẻ bằng link…", "Share with a link…")) { close(); askShare(listOf(i)) }
     if (!i.folder) {
-        MenuRow(R.drawable.i_share_android, t("Chia sẻ", "Share")) { close(); Ui.dialog = Dialog.Send(i, true) }
+        MenuRow(R.drawable.i_send_f, t("Gửi file qua app khác", "Send the file to another app")) { close(); Ui.dialog = Dialog.Send(i, true) }
         MenuRow(R.drawable.i_open, t("Mở bằng app khác", "Open with another app")) { close(); Ui.dialog = Dialog.Send(i, false) }
+    }
+    if (guest) {
+        MenuRow(R.drawable.i_info, t("Chi tiết", "Details")) { close(); Ui.dialog = Dialog.Info(i) }
+        return@Sheet
     }
     MenuRow(if (i.starred) R.drawable.i_star else R.drawable.i_star_regular, if (i.starred) t("Bỏ gắn sao", "Unstar") else t("Gắn sao", "Star")) { close(); Nex.send("star", "ids" to one, "on" to !i.starred) }
     MenuRow(R.drawable.i_rename, t("Đổi tên", "Rename")) { close(); askRename(i) }
@@ -185,13 +196,13 @@ fun AlbumSheet() {
 fun AccountsSheet() = Sheet(::close) {
     Title(t("Tài khoản", "Accounts"))
     Nex.accounts.forEach { a ->
-        Row(Modifier.fillMaxWidth().clickable { close(); if (a.id != Nex.current) Nex.send("switch", "id" to a.id) }.padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().clickable { close(); if (a.id != Nex.account || Nex.guest != null) Nex.send("switch", "id" to a.id) }.padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Avatar(a.name, 42)
             Column(Modifier.weight(1f).padding(start = 14.dp)) {
                 Txt(a.name, weight = FontWeight.SemiBold, lines = 1)
                 Txt(if (a.id == 0L) t("Chạy thử trên máy", "Local demo") else "+${a.phone}", size = 13.sp, color = th.sub)
             }
-            if (a.id == Nex.current) Ico(R.drawable.i_checkmark_circle_f, tint = th.accent)
+            if (a.id == Nex.account) Ico(R.drawable.i_checkmark_circle_f, tint = th.accent)
         }
     }
     MenuRow(R.drawable.i_person_add, t("Thêm tài khoản", "Add account")) { close(); Nex.send("login_start") }
@@ -207,14 +218,15 @@ fun TransfersSheet() = Sheet(::close, true) {
             v.flood > 0 && v.busy -> rest(v.flood)
             v.busy -> "${t("Đang truyền", "Transferring")} $left · ${human(v.rows.sumOf { it.speed })}/s"
             v.failed > 0 -> "${v.failed} ${t("file lỗi", "failed")}"
-            v.paused > 0 -> "${v.paused} ${t("đang tạm dừng", "paused")}"
+            v.paused > 0 -> pausedText(v.paused)
             v.done > 0 -> t("Đã xong", "All done")
             else -> t("Truyền file", "Transfers")
         }
         Txt(s, Modifier.weight(1f), size = 18.sp, weight = FontWeight.Bold, lines = 1)
         if (v.done > 0) IconBtn(R.drawable.i_broom, t("Xoá mục đã xong", "Clear finished"), tint = th.sub, size = 20.dp) { Nex.send("clear_done") }
         if (v.busy) IconBtn(R.drawable.i_pause, t("Tạm dừng tất cả", "Pause all"), tint = th.sub, size = 20.dp) { Nex.send("pause", "id" to null) }
-        else if (v.paused + v.failed > 0) IconBtn(R.drawable.i_play, t("Tiếp tục tất cả", "Resume all"), tint = th.sub, size = 20.dp) { Nex.send("resume", "id" to null) }
+        else if (v.paused > 0) Btn(t("Tiếp tục", "Resume"), Modifier.padding(end = 8.dp), R.drawable.i_play) { Nex.send("resume", "id" to null) }
+        else if (v.failed > 0) IconBtn(R.drawable.i_play, t("Tiếp tục tất cả", "Resume all"), tint = th.sub, size = 20.dp) { Nex.send("resume", "id" to null) }
     }
     if (!v.any) Txt(t("Chưa có file nào đang tải lên hay tải xuống.", "Nothing is being uploaded or downloaded."), Modifier.padding(20.dp), color = th.sub)
     LazyColumn(Modifier.heightIn(max = 520.dp)) {
@@ -249,8 +261,8 @@ private fun Row(x: Transfer) = Row(Modifier.fillMaxWidth().padding(start = 20.dp
 // ---- dialogs ----
 
 @Composable
-private fun Box2(title: String, yes: String, danger: Boolean, enabled: Boolean, run: () -> Unit, content: @Composable () -> Unit) = AlertDialog(
-    { Ui.dialog = null }, { Btn(yes, primary = !danger, danger = danger, enabled = enabled, on = run) },
+fun Box2(title: String, yes: String, danger: Boolean, enabled: Boolean, run: () -> Unit, busy: Boolean = false, content: @Composable () -> Unit) = AlertDialog(
+    { Ui.dialog = null }, { Btn(yes, primary = !danger, danger = danger, busy = busy, enabled = enabled, on = run) },
     dismissButton = { Link(t("Huỷ", "Cancel"), color = th.sub) { Ui.dialog = null } },
     title = { Txt(title, size = 20.sp, weight = FontWeight.Bold) }, text = content, containerColor = th.card, shape = RoundedCornerShape(24.dp),
 )
@@ -285,6 +297,8 @@ fun Dialogs(d: Dialog) {
         )
         is Dialog.AlbumMenu -> Sheet(shut) {
             Title(d.name)
+            val v = Nex.place?.items.orEmpty()
+            if (v.isNotEmpty()) MenuRow(R.drawable.i_share_android_f, t("Chia sẻ bằng link…", "Share with a link…")) { Ui.dialog = Dialog.NewShare(v.map { it.id }, d.name) }
             MenuRow(R.drawable.i_rename, t("Đổi tên", "Rename")) {
                 Ui.dialog = Dialog.Prompt(t("Đổi tên", "Rename"), t("Tên bộ sưu tập", "Collection name"), t("Lưu", "Save"), d.name) { Nex.send("album_rename", "id" to d.id, "name" to it) }
             }
@@ -294,6 +308,10 @@ fun Dialogs(d: Dialog) {
                 if (Nex.place?.arg == d.id) Nex.back()
             }
         }
+        is Dialog.NewShare -> ShareForm(d)
+        is Dialog.Shared -> SharedLink(d.id)
+        is Dialog.OpenLink -> OpenLinkForm(d)
+        is Dialog.SharePass -> SharePassForm(d)
         is Dialog.Send -> {
             val c = LocalContext.current
             val f = remember(d) { Nex.view(d.i.id, true) }

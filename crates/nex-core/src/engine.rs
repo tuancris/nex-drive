@@ -3,6 +3,7 @@ use crate::lang::t;
 use crate::mail::Mail;
 use crate::model::*;
 use crate::remote::*;
+use crate::share::{ShareInfo, ShareOpts};
 use crate::store::Store;
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
@@ -58,6 +59,13 @@ pub enum Cmd {
     Refresh,
     Rebuild,
     SetKey(String),
+    /// Shares files and folders, see [`Event::Shared`].
+    Share { ids: Vec<Id>, name: String, opts: ShareOpts },
+    /// Ends a share for everyone, or forgets one that was opened.
+    ShareStop(Id),
+    ShareRetry(Id),
+    /// Opens somebody's link, see [`Event::ShareOpened`] and [`Event::SharePass`].
+    ShareOpen { link: String, pass: Option<String> },
     Logout,
 }
 
@@ -103,6 +111,13 @@ pub enum Event {
     /// The channel is encrypted and this PC has no key. `true` if a wrong one was just entered.
     NeedKey(bool),
     KeyReady,
+    Shares(Vec<ShareInfo>),
+    /// A share was created: its link works already, while the files are still being posted.
+    Shared(Share),
+    /// This link needs a password. `true` if a wrong one was just entered.
+    SharePass { link: String, wrong: bool },
+    /// The share is in the list and can be entered with [`Engine::guest`].
+    ShareOpened(Id),
     Toast { ok: bool, text: String },
     LoggedOut,
 }
@@ -175,6 +190,12 @@ pub struct Inner {
     thumbs: Semaphore,
     pub(crate) stream: tokio::sync::OnceCell<(u16, String)>,
     pub(crate) sizes: Mutex<()>,
+    /// Somebody else's share: read-only, without a journal.
+    pub(crate) guest: bool,
+    pub(crate) share_work: Notify,
+    pub(crate) shares_dirty: AtomicBool,
+    /// Bytes of unfinished files that are already in a share's channel.
+    pub(crate) share_live: Mutex<HashMap<Id, u64>>,
 }
 
 struct Fetching {
@@ -373,9 +394,15 @@ impl Inner {
         if !enc {
             return Ok(None);
         }
+        Ok(Some(crypto::FileCipher::from_key(&self.file_key(id)?)))
+    }
+    pub(crate) fn file_key(&self, id: &str) -> Result<Master> {
+        if let Some(k) = self.store.file_key(id)?.as_deref().and_then(crate::share::key_of) {
+            return Ok(k);
+        }
         match &*self.key.lock() {
-            Some(k) => Ok(Some(crypto::FileCipher::new(k, id))),
-            None => bail!("{}", crate::sync::need_key()),
+            Some(k) if !self.guest => Ok(crypto::file_key(k, id)),
+            _ => bail!("{}", crate::sync::need_key()),
         }
     }
 
@@ -404,10 +431,14 @@ impl Inner {
         Ok(())
     }
     pub(crate) fn changed(&self) {
+        self.shares_dirty.store(true, Ordering::Relaxed);
         let _ = self.side();
         self.emit(Event::Changed);
     }
     pub(crate) fn commit(&self, ops: Vec<Op>) -> Result<()> {
+        if self.guest {
+            bail!("{}", t("Mục được chia sẻ chỉ xem và tải được", "Shared items can only be viewed and downloaded"));
+        }
         self.store.commit(ops)?;
         self.changed();
         self.sync_now.notify_one();
@@ -423,7 +454,7 @@ impl Inner {
         }
     }
 
-    async fn thumb(self: &Arc<Self>, id: &str) -> Result<Option<PathBuf>> {
+    pub(crate) async fn thumb(self: &Arc<Self>, id: &str) -> Result<Option<PathBuf>> {
         let p = self.thumb_path(id);
         if !safe_id(id) {
             return Ok(None);
@@ -456,7 +487,7 @@ impl Inner {
     }
 
     /// The original file in the cache, downloaded if missing.
-    async fn cached(self: &Arc<Self>, it: &Item, k: Kind, progress: impl Fn(u64)) -> Result<PathBuf> {
+    pub(crate) async fn cached(self: &Arc<Self>, it: &Item, k: Kind, progress: impl Fn(u64)) -> Result<PathBuf> {
         if !safe_id(&it.id) {
             bail!("id")
         }
@@ -685,7 +716,7 @@ impl Inner {
             }
         }
     }
-    fn ensure_dir(&self, parent: &str, name: &str, ops: &mut Vec<Op>, made: &mut HashMap<(Id, String), Id>) -> Id {
+    pub(crate) fn ensure_dir(&self, parent: &str, name: &str, ops: &mut Vec<Op>, made: &mut HashMap<(Id, String), Id>) -> Id {
         let k = (parent.to_string(), name.to_string());
         if let Some(id) = made.get(&k) {
             return id.clone();
@@ -827,6 +858,10 @@ impl Inner {
 
     fn exec(self: &Arc<Self>, cmd: Cmd) -> Result<()> {
         use TState::*;
+        let writes = matches!(cmd, Cmd::EmptyTrash | Cmd::Upload { .. } | Cmd::UploadDocs { .. } | Cmd::BackupAdd(_) | Cmd::BackupAs { .. } | Cmd::BackupNow | Cmd::Complete(_));
+        if self.guest && writes {
+            return self.commit(vec![]);
+        }
         match cmd {
             Cmd::List { seq, view, sort, desc } => {
                 let items = Arc::new(self.store.list(&view, sort, desc)?);
@@ -884,7 +919,12 @@ impl Inner {
             }
             Cmd::Complete(c) => self.complete(&c)?,
             Cmd::Unview(id) => self.unview(&id),
-            Cmd::SetKey(_) | Cmd::Fetch { .. } | Cmd::View { .. } | Cmd::Warm(_) | Cmd::Check { .. } | Cmd::Thumb(_) | Cmd::Stream(_) | Cmd::Rebuild | Cmd::Logout => unreachable!(),
+            Cmd::ShareRetry(id) => {
+                self.store.share_failed(&id, "")?;
+                self.shares_dirty.store(true, Ordering::Relaxed);
+                self.share_work.notify_one();
+            }
+            Cmd::Share { .. } | Cmd::ShareStop(_) | Cmd::ShareOpen { .. } | Cmd::SetKey(_) | Cmd::Fetch { .. } | Cmd::View { .. } | Cmd::Warm(_) | Cmd::Check { .. } | Cmd::Thumb(_) | Cmd::Stream(_) | Cmd::Rebuild | Cmd::Logout => unreachable!(),
         }
         Ok(())
     }
@@ -912,6 +952,11 @@ impl Inner {
                 let url = crate::stream::url(&self, &id).await?;
                 self.emit(Event::StreamUrl(url));
             }
+            Cmd::Rebuild if self.guest => self.sync_now.notify_one(),
+            Cmd::Share { .. } | Cmd::ShareStop(_) | Cmd::ShareOpen { .. } | Cmd::SetKey(_) if self.guest => self.commit(vec![])?,
+            Cmd::Share { ids, name, opts } => self.share_new(ids, name, opts).await?,
+            Cmd::ShareStop(id) => self.share_stop(&id).await?,
+            Cmd::ShareOpen { link, pass } => self.share_open(link, pass).await?,
             Cmd::Rebuild => {
                 self.rebuild().await?;
                 self.toast(true, t("Đã dựng lại từ Telegram", "Rebuilt from Telegram"));
@@ -940,6 +985,14 @@ impl Inner {
         Ok(())
     }
 
+    async fn ticker(&self) {
+        let mut last = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            self.tick(last.elapsed().as_secs_f64());
+            last = Instant::now();
+        }
+    }
     fn tick(&self, secs: f64) {
         let mut any = false;
         for l in self.live.lock().values_mut() {
@@ -947,6 +1000,9 @@ impl Inner {
             l.last = l.done;
             l.speed = if l.speed == 0.0 { v } else { l.speed * 0.7 + v * 0.3 };
             any = true;
+        }
+        if self.shares_dirty.swap(false, Ordering::Relaxed) || !self.share_live.lock().is_empty() {
+            self.tell_shares();
         }
         if (self.transfers_dirty.swap(false, Ordering::Relaxed) || any)
             && let Ok(mut l) = self.store.transfers()
@@ -997,6 +1053,19 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(rt: &Handle, dir: &Path, remote: Arc<dyn Remote>, hooks: Hooks) -> Result<Engine> {
+        Self::launch(rt, dir, remote, hooks, None)
+    }
+
+    /// Enters a share that this account has opened: a read-only library with its own downloads and cache.
+    /// `self` is the account's engine; the new one stops when it is dropped.
+    pub fn guest(&self, id: &str, hooks: Hooks) -> Result<Engine> {
+        let s = self.inner.store.share(id)?.filter(|s| s.kind == ShareKind::Guest && safe_id(id));
+        let (s, key) = s.and_then(|s| crate::share::key_of(&s.key).map(|k| (s, k))).ok_or(RemoteErr::NotFound)?;
+        let dir = self.inner.share_dir(id);
+        Self::launch(&self.rt, &dir, self.inner.remote.channel(s.chan), hooks, Some(key))
+    }
+
+    fn launch(rt: &Handle, dir: &Path, remote: Arc<dyn Remote>, hooks: Hooks, guest: Option<Master>) -> Result<Engine> {
         for d in ["thumbs", "previews", "cache"] {
             std::fs::create_dir_all(dir.join(d))?;
         }
@@ -1026,10 +1095,28 @@ impl Engine {
             thumbs: Semaphore::new(4),
             stream: Default::default(),
             sizes: Default::default(),
+            guest: guest.is_some(),
+            share_work: Notify::new(),
+            shares_dirty: true.into(),
+            share_live: Default::default(),
         });
-        inner.load_key();
+        match guest {
+            Some(k) => *inner.key.lock() = Some(k),
+            None => inner.load_key(),
+        }
         inner.changed();
         let mut tasks = vec![];
+        if guest.is_some() {
+            let i = inner.clone();
+            tasks.push(rt.spawn(async move { i.guest_sync().await }).abort_handle());
+            let i = inner.clone();
+            tasks.push(rt.spawn(async move { i.schedule().await }).abort_handle());
+            let i = inner.clone();
+            tasks.push(rt.spawn(async move { i.ticker().await }).abort_handle());
+            return Ok(Engine { inner, rt: rt.clone(), tasks });
+        }
+        let i = inner.clone();
+        tasks.push(rt.spawn(async move { i.sharer().await }).abort_handle());
         let i = inner.clone();
         tasks.push(rt.spawn(async move {
             loop {
@@ -1044,14 +1131,7 @@ impl Engine {
         let i = inner.clone();
         tasks.push(rt.spawn(async move { i.packer().await }).abort_handle());
         let i = inner.clone();
-        tasks.push(rt.spawn(async move {
-            let mut last = Instant::now();
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                i.tick(last.elapsed().as_secs_f64());
-                last = Instant::now();
-            }
-        }).abort_handle());
+        tasks.push(rt.spawn(async move { i.ticker().await }).abort_handle());
         let i = inner.clone();
         tasks.push(rt.spawn(async move {
             loop {

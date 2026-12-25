@@ -70,6 +70,7 @@ Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tua
 |---|---|
 | 🗂 **Real folders** | Nested folders, rename, stars, trash with undo; drag files in from Explorer and back out, copy them with Ctrl+C straight into a chat, or share them to NexDrive from any Android app |
 | 🖼 **Photos and videos** | Monthly timeline, in-app viewer with zoom. Photos open at once from a small quick preview while the original loads; videos stream without a full download (in the app on Android, in your browser on Windows) |
+| 🔗 **Sharing** | Turn files, folders or collections into a link: a Telegram album that anybody with Telegram can look at, or an encrypted NexDrive link with an optional password. [How it works](#sharing) |
 | 📚 **Collections** | Group files from different folders without duplicating data |
 | ⚡ **Parallel transfers** | Several parts of a file move at once; pause and resume, even after restarting the app |
 | 📦 **Large files** | Split automatically above Telegram's limit, then rejoined and verified with BLAKE3 on download |
@@ -99,6 +100,24 @@ Prefer not to install anything? Download [`NexDrive.exe`](https://github.com/tua
   <img src="docs/screenshots/android-dark.png" width="24%" alt="The dark theme on Android">
 </p>
 
+## Sharing
+
+Right-click something on Windows, or tap its three dots on Android, and choose **Share**. Two kinds of links:
+
+| | Telegram album | NexDrive link |
+|---|---|---|
+| **People need** | Telegram, on any device including iPhone | NexDrive for Windows or Android |
+| **They get** | Photos and videos in a chat, sorted by folder. Photos are sent at screen size, or as original files if you choose | The original files and folders. They can look, download, or save them to their own library without downloading anything first |
+| **Encrypted** | No. Telegram and everyone with the link can see it | Yes. The key is in the part of the link after `#`, which Telegram's servers are never sent when the link is opened |
+| **Password** | No | Optional |
+
+Both can expire, and both can ask you to approve each person in Telegram first. An expired link lets nobody new in; people who already joined stay until you choose **Stop sharing**, which deletes the shared copy. What somebody has already downloaded or saved cannot be taken back.
+
+Every share is a private channel of its own in your Telegram account, separate from your library, and people who open it can see that channel only. NexDrive has to stay open until everything has been posted, and Telegram slows down large shares.
+
+> [!TIP]
+> Do not send a NexDrive link through a Telegram chat if Telegram itself must not be able to read the files, unless it has a password that you send some other way.
+
 ## How it works
 
 ```mermaid
@@ -119,6 +138,9 @@ No. You sign in with your own account and your files stay in your own private ch
 
 **Can Telegram read them?**
 By default, files sit on Telegram's servers like anything else you post in a channel. For more privacy, turn on end-to-end encryption in Settings. Nobody can recover a forgotten encryption password, and files uploaded before you turned it on stay unencrypted.
+
+**What can people see when I share something?**
+Only what you put in that share. They never get access to your library, your encryption password or your other shares. In a Telegram channel, members cannot see each other or who is behind it, but you can see who joined.
 
 **Where is my session stored?**
 On Windows in `%LOCALAPPDATA%\NexDrive`, encrypted with DPAPI for your Windows account. On Android in the app's private storage, encrypted with a key from the Android Keystore and excluded from phone backups. You can sign out in the app or revoke the session from Telegram's Devices screen.
@@ -150,7 +172,7 @@ Not yet. macOS is planned.
 
 ## Status
 
-NexDrive is an early release, and the Android app is brand new. Start with files you can afford to lose, and [open an issue](https://github.com/tuancris/nex-drive/issues) if something breaks.
+NexDrive is an early release, and sharing is new in version 0.6. Use version 0.6 or later on all of your devices: older ones do not know about shares, and cannot open files you saved from somebody else's. Start with files you can afford to lose, and [open an issue](https://github.com/tuancris/nex-drive/issues) if something breaks.
 
 Not available yet: a code signing certificate, macOS.
 

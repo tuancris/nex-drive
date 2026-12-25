@@ -47,11 +47,39 @@ pub fn open(m: &Master, data: &[u8]) -> Option<Vec<u8>> {
 /// Every file has its own key, so the part index is a sufficient nonce and never repeats.
 /// Requirement: a file ID must only ever be used for one content.
 pub struct FileCipher(XChaCha20Poly1305);
+/// The key of one file. It opens that file and nothing else, so it can be given away.
+pub fn file_key(m: &Master, file: &str) -> Master {
+    let mut h = blake3::Hasher::new_derive_key("nexdrive 2026 file key v1");
+    h.update(m).update(file.as_bytes());
+    *h.finalize().as_bytes()
+}
+/// The key of a shared file that is not encrypted in the vault.
+pub fn shared_file_key(share: &Master, file: &str) -> Master {
+    let mut h = blake3::Hasher::new_derive_key("nexdrive 2026 shared file key v1");
+    h.update(share).update(file.as_bytes());
+    *h.finalize().as_bytes()
+}
+/// The key of a share: the secret from its link and, if there is one, its password.
+pub fn share_key(secret: &Master, pass: Option<&str>) -> Result<Master> {
+    let mut h = blake3::Hasher::new_derive_key("nexdrive 2026 share key v1");
+    h.update(secret);
+    if let Some(p) = pass {
+        h.update(&derive(p, secret)?);
+    }
+    Ok(*h.finalize().as_bytes())
+}
+/// Tells a wrong share password from the right one without asking Telegram.
+pub fn share_check(key: &Master) -> [u8; 4] {
+    let h = blake3::derive_key("nexdrive 2026 share check v1", key);
+    [h[0], h[1], h[2], h[3]]
+}
+
 impl FileCipher {
     pub fn new(m: &Master, file: &str) -> Self {
-        let mut h = blake3::Hasher::new_derive_key("nexdrive 2026 file key v1");
-        h.update(m).update(file.as_bytes());
-        FileCipher(XChaCha20Poly1305::new(Key::from_slice(h.finalize().as_bytes())))
+        Self::from_key(&file_key(m, file))
+    }
+    pub fn from_key(k: &Master) -> Self {
+        FileCipher(XChaCha20Poly1305::new(Key::from_slice(k)))
     }
     fn nonce(i: u64) -> [u8; 24] {
         let mut n = [0; 24];

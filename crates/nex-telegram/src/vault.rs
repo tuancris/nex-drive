@@ -66,12 +66,8 @@ impl Vault {
     }
 
     async fn check(tg: &Tg, id: i64, hash: i64) -> RResult<bool> {
-        let channel = types::InputChannel { channel_id: id, access_hash: hash }.into();
-        match tg.call(&f::channels::GetFullChannel { channel }).await.map_err(err) {
-            Ok(enums::messages::ChatFull::Full(full)) => Ok(match full.full_chat {
-                enums::ChatFull::ChannelFull(c) => c.about.contains(MARK),
-                _ => false,
-            }),
+        match Self::about(tg, id, hash).await {
+            Ok(about) => Ok(about.is_some_and(|a| a.contains(MARK))),
             Err(RemoteErr::Other(_)) => Ok(false), // the channel was deleted or left
             Err(e) => Err(e),
         }
@@ -138,32 +134,33 @@ impl Vault {
     }
 
     async fn create(tg: &Tg) -> RResult<(i64, i64)> {
+        Self::make(tg, "NexDrive", &format!("NexDrive storage. Do not delete this channel. {MARK}")).await
+    }
+    async fn make(tg: &Tg, title: &str, about: &str) -> RResult<(i64, i64)> {
         let r = tg
             .call(&f::channels::CreateChannel {
                 broadcast: true,
                 megagroup: false,
                 for_import: false,
                 forum: false,
-                title: "NexDrive".into(),
-                about: format!("NexDrive storage. Do not delete this channel. {MARK}"),
+                title: title.into(),
+                about: about.into(),
                 geo_point: None,
                 address: None,
                 ttl_period: None,
             })
             .await
             .map_err(err)?;
-        let chats = match r {
-            enums::Updates::Updates(u) => u.chats,
-            enums::Updates::Combined(u) => u.chats,
-            _ => vec![],
-        };
-        chats
-            .into_iter()
-            .find_map(|c| match c {
-                enums::Chat::Channel(c) => Some((c.id, c.access_hash?)),
-                _ => None,
-            })
-            .ok_or_else(|| RemoteErr::Other("createChannel".into()))
+        first_channel(r).map(|c| c.0).ok_or_else(|| RemoteErr::Other("createChannel".into()))
+    }
+
+    async fn about(tg: &Tg, id: i64, hash: i64) -> RResult<Option<String>> {
+        let channel = types::InputChannel { channel_id: id, access_hash: hash }.into();
+        let enums::messages::ChatFull::Full(full) = tg.call(&f::channels::GetFullChannel { channel }).await.map_err(err)?;
+        Ok(match full.full_chat {
+            enums::ChatFull::ChannelFull(c) => Some(c.about),
+            _ => None,
+        })
     }
 
     fn peer(&self) -> enums::InputPeer {
@@ -256,14 +253,35 @@ impl Vault {
         } else {
             types::InputFile { id, parts, name, md5_checksum: String::new() }.into()
         };
+        if up.look == Look::Photo {
+            return Ok(types::InputMediaUploadedPhoto { spoiler: false, live_photo: false, file, stickers: None, ttl_seconds: None, video: None }.into());
+        }
+        let mut attributes = vec![types::DocumentAttributeFilename { file_name: up.name.clone() }.into()];
+        if let Look::Video { w, h, secs } = up.look {
+            attributes.push(
+                types::DocumentAttributeVideo {
+                    round_message: false,
+                    supports_streaming: true,
+                    nosound: false,
+                    duration: secs,
+                    w,
+                    h,
+                    preload_prefix_size: None,
+                    video_start_ts: None,
+                    video_codec: None,
+                }
+                .into(),
+            );
+        }
+        let video = matches!(up.look, Look::Video { .. });
         Ok(types::InputMediaUploadedDocument {
-            nosound_video: false,
-            force_file: true, // keep every byte as is, do not let Telegram recompress it
+            nosound_video: video, // a silent video stays a video instead of becoming a GIF
+            force_file: !video,   // keep every byte as is, do not let Telegram recompress it
             spoiler: false,
             file,
             thumb,
             mime_type: up.mime.clone(),
-            attributes: vec![types::DocumentAttributeFilename { file_name: up.name.clone() }.into()],
+            attributes,
             stickers: None,
             video_cover: None,
             video_timestamp: None,
@@ -298,6 +316,22 @@ impl Vault {
         };
         let r = self.tg.call(&req).await.map_err(err)?;
         Ok(new_id(&r, random_id))
+    }
+}
+
+/// The first channel in a response, with its title.
+fn first_channel(u: enums::Updates) -> Option<(Chan, String)> {
+    let chats = match u {
+        enums::Updates::Updates(u) => u.chats,
+        enums::Updates::Combined(u) => u.chats,
+        _ => vec![],
+    };
+    chats.into_iter().find_map(channel_of)
+}
+fn channel_of(c: enums::Chat) -> Option<(Chan, String)> {
+    match c {
+        enums::Chat::Channel(c) => Some(((c.id, c.access_hash?), c.title)),
+        _ => None,
     }
 }
 
@@ -380,7 +414,24 @@ fn media(m: enums::MessageMedia, msg: i32) -> Option<(String, u64, Loc)> {
     }
 }
 
+/// What is needed to post the media of a message again.
+fn staged(m: enums::MessageMedia) -> Option<Staged> {
+    match m {
+        enums::MessageMedia::Document(types::MessageMediaDocument { document: Some(enums::Document::Document(d)), .. }) => {
+            Some(Staged { id: d.id, access_hash: d.access_hash, reference: d.file_reference, photo: false })
+        }
+        enums::MessageMedia::Photo(types::MessageMediaPhoto { photo: Some(enums::Photo::Photo(p)), .. }) => {
+            Some(Staged { id: p.id, access_hash: p.access_hash, reference: p.file_reference, photo: true })
+        }
+        _ => None,
+    }
+}
+
 fn document(d: &Staged) -> enums::InputMedia {
+    if d.photo {
+        let id = types::InputPhoto { id: d.id, access_hash: d.access_hash, file_reference: d.reference.clone() }.into();
+        return types::InputMediaPhoto { spoiler: false, live_photo: false, id, ttl_seconds: None, video: None }.into();
+    }
     types::InputMediaDocument {
         spoiler: false,
         id: types::InputDocument { id: d.id, access_hash: d.access_hash, file_reference: d.reference.clone() }.into(),
@@ -472,12 +523,7 @@ impl Remote for Vault {
     async fn stage(&self, up: &Uploaded, thumb: Option<Vec<u8>>) -> RResult<Staged> {
         let media = self.uploaded(up, thumb).await?;
         let req = f::messages::UploadMedia { business_connection_id: None, peer: self.peer(), media };
-        match self.tg.call(&req).await.map_err(err)? {
-            enums::MessageMedia::Document(types::MessageMediaDocument { document: Some(enums::Document::Document(d)), .. }) => {
-                Ok(Staged { id: d.id, access_hash: d.access_hash, reference: d.file_reference })
-            }
-            _ => Err(RemoteErr::Other("uploadMedia".into())),
-        }
+        staged(self.tg.call(&req).await.map_err(err)?).ok_or_else(|| RemoteErr::Other("uploadMedia".into()))
     }
 
     async fn send_group(&self, items: &[Outgoing]) -> RResult<Vec<Option<i32>>> {
@@ -531,5 +577,75 @@ impl Remote for Vault {
     }
     async fn logout(&self) {
         self.tg.logout().await;
+    }
+
+    async fn refer(&self, msgs: &[i32]) -> RResult<Vec<Option<Staged>>> {
+        let id = msgs.iter().map(|m| types::InputMessageId { id: *m }.into()).collect();
+        let r = self.tg.call(&f::channels::GetMessages { channel: self.channel(), id }).await.map_err(err)?;
+        let mut found: HashMap<i32, Staged> = list(r)
+            .into_iter()
+            .filter_map(|m| match m {
+                enums::Message::Message(m) => Some((m.id, staged(m.media?)?)),
+                _ => None,
+            })
+            .collect();
+        Ok(msgs.iter().map(|m| found.remove(m)).collect())
+    }
+    async fn new_channel(&self, title: &str, about: &str) -> RResult<Chan> {
+        Self::make(&self.tg, title, about).await
+    }
+    fn channel(&self, chan: Chan) -> Arc<dyn Remote> {
+        Arc::new(Self::known(self.tg.clone(), chan, self.max_parts))
+    }
+    async fn invite(&self, until: i64, ask: bool) -> RResult<String> {
+        let req = f::messages::ExportChatInvite {
+            legacy_revoke_permanent: false,
+            request_needed: ask,
+            peer: self.peer(),
+            expire_date: (until > 0).then_some(until as i32),
+            usage_limit: None,
+            title: None,
+            subscription_pricing: None,
+        };
+        match self.tg.call(&req).await.map_err(err)? {
+            enums::ExportedChatInvite::ChatInviteExported(i) => Ok(i.link),
+            _ => Err(RemoteErr::Other("exportChatInvite".into())),
+        }
+    }
+    async fn join(&self, hash: &str) -> RResult<Joined> {
+        let gone = || RemoteErr::Other("INVITE_HASH_INVALID".into());
+        let check = f::messages::CheckChatInvite { hash: hash.into() };
+        match self.tg.call(&check).await.map_err(err)? {
+            enums::ChatInvite::Already(a) => {
+                let (chan, title) = channel_of(a.chat).ok_or_else(gone)?;
+                return Ok(Joined::In { chan, title });
+            }
+            // Only channels are shares; do not walk into somebody's group by accident.
+            enums::ChatInvite::Invite(i) if !i.broadcast => return Err(gone()),
+            _ => {}
+        }
+        match self.tg.call(&f::messages::ImportChatInvite { hash: hash.into() }).await {
+            Ok(enums::messages::ChatInviteJoinResult::Ok(r)) => {
+                let (chan, title) = first_channel(r.updates).ok_or_else(|| RemoteErr::Net("importChatInvite".into()))?;
+                Ok(Joined::In { chan, title })
+            }
+            Ok(_) => Err(gone()),
+            Err(e) if e.is("INVITE_REQUEST_SENT") => Ok(Joined::Waiting),
+            // The answer to an earlier attempt got lost: asking again finds the channel.
+            Err(e) if e.is("USER_ALREADY_PARTICIPANT") => Err(RemoteErr::Net(e.to_string())),
+            Err(e) => Err(err(e)),
+        }
+    }
+    async fn destroy(&self) -> RResult<()> {
+        // The vault must survive any mistake above, so look at the channel itself first.
+        let about = Self::about(&self.tg, self.id, self.hash).await?.unwrap_or_default();
+        if !about.contains(SHARE_MARK) || about.contains(MARK) {
+            let s = nex_core::lang::t("Mô tả kênh đã bị sửa. Hãy tự xoá kênh này trong Telegram.", "The channel's description was changed. Delete this channel in Telegram yourself.");
+            return Err(RemoteErr::Other(s.into()));
+        }
+        self.tg.call(&f::channels::DeleteChannel { channel: self.channel() }).await.map(|_| ()).map_err(err)
+    }
+    async fn leave(&self) -> RResult<()> {
+        self.tg.call(&f::channels::LeaveChannel { channel: self.channel() }).await.map(|_| ()).map_err(err)
     }
 }

@@ -219,6 +219,7 @@ impl Inner {
             big: data.len() > 10 << 20,
             name: "nexdrive-snapshot.bin".into(),
             mime: "application/octet-stream".into(),
+            look: Look::File,
         };
         for (i, b) in data.chunks(WIRE_CHUNK as usize).enumerate() {
             self.call(Kind::Data, || self.remote.save_part(up.file_id, i as i32, parts, up.big, b.to_vec())).await?;

@@ -55,7 +55,7 @@ import androidx.compose.ui.unit.sp
 private const val SITE = "https://github.com/tuancris/nex-drive"
 
 @Composable
-private fun Modifier.panel() = fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(th.card).border(1.dp, th.line, RoundedCornerShape(18.dp))
+fun Modifier.panel() = fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(th.card).border(1.dp, th.line, RoundedCornerShape(18.dp))
 
 @Composable
 fun Albums() = Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -109,10 +109,11 @@ fun Menu() = Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(re
         }
     }
     Column(Modifier.panel()) {
-        MenuRow(R.drawable.i_cloud_bidirectional, t("Truyền file", "Transfers"), tint = th.text, sub = Nex.now.let { v -> if (v.busy) "${v.active + v.queued} ${t("đang truyền", "in progress")}" else if (v.failed > 0) "${v.failed} ${t("file lỗi", "failed")}" else null }) { Ui.sheet = "transfers" }
+        MenuRow(R.drawable.i_cloud_bidirectional, t("Truyền file", "Transfers"), tint = th.text, sub = Nex.now.let { v -> if (v.busy) "${v.active + v.queued} ${t("đang truyền", "in progress")}" else if (v.failed > 0) "${v.failed} ${t("file lỗi", "failed")}" else if (v.paused > 0) pausedText(v.paused) else null }) { Ui.sheet = "transfers" }
         MenuRow(R.drawable.i_camera_f, t("Tự sao lưu ảnh", "Photo backup"), sub = if (Nex.backups.isEmpty()) t("Đang tắt", "Off") else "${Nex.backups.size} ${t("thư mục", if (Nex.backups.size == 1) "folder" else "folders")}") { Ui.page = "backup" }
     }
     Column(Modifier.panel()) {
+        MenuRow(R.drawable.c_people, t("Chia sẻ", "Shared"), colored = true, sub = Nex.shares.size.takeIf { it > 0 }?.let { "$it ${t("mục", if (it == 1) "share" else "shares")}" }) { Ui.page = "shares" }
         MenuRow(R.drawable.c_history, t("Gần đây", "Recent"), colored = true) { Nex.go(Place("recent")) }
         MenuRow(R.drawable.c_star, t("Gắn sao", "Starred"), colored = true) { Nex.go(Place("starred")) }
         MenuRow(R.drawable.c_delete, t("Thùng rác", "Trash"), colored = true) { Nex.go(Place("trash")) }
@@ -126,7 +127,7 @@ fun Menu() = Column(Modifier.fillMaxSize().statusBarsPadding().verticalScroll(re
 // ---- full pages ----
 
 @Composable
-private fun Page(title: String, content: @Composable ColumnScope.() -> Unit) {
+fun Page(title: String, content: @Composable ColumnScope.() -> Unit) {
     BackHandler { Ui.page = null }
     Column(Modifier.fillMaxSize().background(th.bg).clickable(enabled = false) {}.statusBarsPadding()) {
         Row(Modifier.padding(horizontal = 6.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -137,14 +138,14 @@ private fun Page(title: String, content: @Composable ColumnScope.() -> Unit) {
     }
 }
 @Composable
-private fun Head(s: String) = Txt(s, Modifier.padding(start = 4.dp, top = 22.dp, bottom = 8.dp), size = 13.sp, weight = FontWeight.SemiBold, color = th.sub)
+fun Head(s: String) = Txt(s, Modifier.padding(start = 4.dp, top = 22.dp, bottom = 8.dp), size = 13.sp, weight = FontWeight.SemiBold, color = th.sub)
 
 @Composable
 private fun Toggle(icon: Int, label: String, sub: String?, on: Boolean, set: (Boolean) -> Unit) =
     MenuRow(icon, label, sub = sub, end = { Switch(on, set, colors = SwitchDefaults.colors(checkedTrackColor = th.accent, checkedThumbColor = Color.White, uncheckedTrackColor = th.line, uncheckedThumbColor = th.sub, uncheckedBorderColor = th.line)) }) { set(!on) }
 
 @Composable
-private fun Choice(v: List<Pair<String, Boolean>>, pick: (Int) -> Unit) =
+fun Choice(v: List<Pair<String, Boolean>>, pick: (Int) -> Unit) =
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(if (th.dark) th.card else th.side).padding(4.dp)) {
         v.forEachIndexed { i, (s, on) ->
             Box(Modifier.weight(1f).clip(RoundedCornerShape(11.dp)).background(if (on) th.accent else Color.Transparent).clickable { pick(i) }.height(42.dp), Alignment.Center) {

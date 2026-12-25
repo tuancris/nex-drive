@@ -62,6 +62,12 @@ class MainActivity : ComponentActivity() {
             else -> return
         }
         if (v.isNotEmpty()) Ui.shared = v
+        // A NexDrive link sent from a chat.
+        else i.getStringExtra(Intent.EXTRA_TEXT)?.let { s ->
+            val link = shareLink(s)
+            if (link != null) Ui.dialog = Dialog.OpenLink(link)
+            else Nex.note(false, t("Không thấy link NexDrive trong nội dung này", "There is no NexDrive link in this text"))
+        }
     }
 
     override fun onStart() {

@@ -93,6 +93,8 @@ object Ui {
     var viewer by mutableStateOf<Pair<List<Item>, Int>?>(null)
     var page by mutableStateOf<String?>(null)
     var shared by mutableStateOf<List<Uri>>(emptyList())
+    /** A link is being made or opened. */
+    var busy by mutableStateOf(false)
 }
 
 fun open(i: Item, all: List<Item>) {
@@ -143,8 +145,8 @@ fun HomeScreen() {
                 }
             }
             Column(Modifier.onSizeChanged { bottom = it.height }) {
-                AnimatedVisibility(Nex.now.busy, enter = expandVertically(), exit = shrinkVertically()) { MiniBar() }
-                if (Nex.sel.isEmpty()) Tabs() else Actions()
+                AnimatedVisibility(Nex.now.busy || Nex.now.paused > 0, enter = expandVertically(), exit = shrinkVertically()) { MiniBar() }
+                if (Nex.sel.isNotEmpty()) Actions() else if (Nex.guest != null) GuestTabs() else Tabs()
             }
         }
         if (Nex.locked) Unlock()
@@ -153,7 +155,7 @@ fun HomeScreen() {
             Box(Modifier.fillMaxSize().background(th.bg).clickable(enabled = false) {}) { KeyForm(true) }
         }
         Ui.search?.let { Search(it) }
-        Ui.page?.let { if (it == "settings") Settings() else BackupPage() }
+        Ui.page?.let { when (it) { "settings" -> Settings(); "shares" -> SharesPage(); else -> BackupPage() } }
         Ui.viewer?.let { (v, i) -> Viewer(v, i) }
         AnimatedContent(
             Nex.note, Modifier.align(Alignment.BottomCenter).padding(bottom = with(LocalDensity.current) { bottom.toDp() }),
@@ -166,6 +168,7 @@ fun HomeScreen() {
         "transfers" -> TransfersSheet()
         "accounts" -> AccountsSheet()
         "item" -> Ui.item?.let { ItemSheet(it) }
+        "share" -> Ui.item?.let { SendSheet(it) }
         "move" -> MoveSheet()
         "album" -> AlbumSheet()
     }
@@ -210,6 +213,30 @@ private fun Tabs() {
     }
 }
 
+/** Inside somebody else's share. */
+@Composable
+private fun GuestTabs() {
+    Column(Modifier.background(if (th.dark) th.side else th.bg)) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(th.line))
+        Row(Modifier.fillMaxWidth().navigationBarsPadding().height(64.dp).padding(end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Tab("files", t("File", "Files"), R.drawable.i_folder, R.drawable.i_folder_f)
+            Tab("photos", t("Ảnh", "Photos"), R.drawable.i_image, R.drawable.i_image_f)
+            Btn(t("Lưu vào kho", "Save to library"), Modifier.padding(start = 8.dp), R.drawable.i_upload, enabled = Nex.files > 0) { Nex.keep(emptyList()) }
+        }
+    }
+}
+
+@Composable
+private fun GuestBar() = Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 8.dp, top = 8.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+    IconBtn(R.drawable.i_dismiss, t("Về kho của tôi", "Back to my library")) { Nex.leave() }
+    Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
+        Txt(Nex.guest ?: "", size = 17.sp, weight = FontWeight.Bold, lines = 1)
+        Txt("${t("Được chia sẻ với bạn", "Shared with you")} · ${Nex.files} ${t("file", if (Nex.files == 1L) "file" else "files")} · ${human(Nex.bytes)}", size = 12.5.sp, color = th.sub, lines = 1)
+    }
+    SyncDot()
+    IconBtn(R.drawable.i_search, t("Tìm file", "Search files"), size = 22.dp) { Ui.search = Place("search") }
+}
+
 @Composable
 private fun androidx.compose.foundation.layout.RowScope.Tab(id: String, label: String, icon: Int, full: Int) {
     val on = Nex.tab == id
@@ -222,9 +249,19 @@ private fun androidx.compose.foundation.layout.RowScope.Tab(id: String, label: S
     }
 }
 
+/** Stays while files are moving, and in amber while they are paused, so a paused queue is never out of sight. */
 @Composable
 private fun MiniBar() {
     val v = Nex.now
+    if (!v.busy && v.paused > 0) return Row(
+        Modifier.fillMaxWidth().background(th.star.copy(alpha = 0.16f)).clickable { Ui.sheet = "transfers" }.padding(start = 18.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Ico(R.drawable.i_pause, tint = th.star, size = 20.dp)
+        Spacer(Modifier.width(12.dp))
+        Txt(pausedText(v.paused), Modifier.weight(1f), size = 13.sp, lines = 1, weight = FontWeight.Medium)
+        Link(t("Tiếp tục", "Resume")) { Nex.send("resume", "id" to null) }
+    }
     val left = v.active + v.queued
     Column(Modifier.fillMaxWidth().background(th.sel).clickable { Ui.sheet = "transfers" }) {
         Row(Modifier.padding(horizontal = 18.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -248,9 +285,14 @@ private fun Actions() {
         if (trash) {
             Act(R.drawable.i_arrow_undo, t("Khôi phục", "Restore")) { Nex.restore(ids) }
             Act(R.drawable.i_delete, t("Xoá vĩnh viễn", "Delete forever"), th.danger) { askPurge(ids) }
+        } else if (Nex.guest != null) {
+            val save = saver()
+            Act(R.drawable.i_arrow_download, t("Tải xuống", "Download")) { save(ids); Nex.sel.clear() }
+            Act(R.drawable.i_upload, t("Lưu vào kho", "Save to library")) { Nex.keep(ids) }
         } else {
             val save = saver()
             Act(R.drawable.i_arrow_download, t("Tải xuống", "Download")) { save(ids); Nex.sel.clear() }
+            Act(R.drawable.i_share_android_f, t("Chia sẻ", "Share")) { askShare(v) }
             val on = v.isNotEmpty() && v.all { it.starred }
             Act(if (on) R.drawable.i_star else R.drawable.i_star_regular, if (on) t("Bỏ sao", "Unstar") else t("Gắn sao", "Star")) { Nex.send("star", "ids" to ids, "on" to !on); Nex.sel.clear() }
             Act(R.drawable.i_folder_arrow_right, t("Chuyển", "Move")) { Nex.send("folders"); Ui.sheet = "move" }
@@ -261,8 +303,8 @@ private fun Actions() {
 }
 
 @Composable
-private fun Act(icon: Int, label: String, tint: Color = th.text, on: () -> Unit) =
-    Column(Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = on).padding(horizontal = 10.dp, vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+private fun androidx.compose.foundation.layout.RowScope.Act(icon: Int, label: String, tint: Color = th.text, on: () -> Unit) =
+    Column(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClick = on).padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Ico(icon, tint = tint)
         Txt(label, size = 11.sp, color = tint, lines = 1)
     }
@@ -299,7 +341,7 @@ private fun SearchPill() {
         Spacer(Modifier.width(12.dp))
         Txt(label, Modifier.weight(1f), color = th.sub, lines = 1)
         SyncDot()
-        Box(Modifier.clip(CircleShape).clickable { Ui.sheet = "accounts" }.semantics { contentDescription = t("Tài khoản", "Account") }) { Avatar(Nex.accounts.find { it.id == Nex.current }?.name ?: "N") }
+        Box(Modifier.clip(CircleShape).clickable { Ui.sheet = "accounts" }.semantics { contentDescription = t("Tài khoản", "Account") }) { Avatar(Nex.accounts.find { it.id == Nex.account }?.name ?: "N") }
     }
 }
 
@@ -350,7 +392,7 @@ private fun TitleBar(p: Place) {
                     IconBtn(if (Nex.list) R.drawable.i_grid else R.drawable.i_apps_list, if (Nex.list) t("Xem dạng lưới", "Grid view") else t("Xem dạng danh sách", "List view"), tint = th.sub, size = 22.dp) { Nex.send("set", "list" to !Nex.list) }
                 }
             }
-            if (p.view == "album") IconBtn(R.drawable.i_more_vertical_f, t("Thêm", "More"), tint = th.sub, size = 20.dp) { Ui.dialog = Dialog.AlbumMenu(p.arg, title(p)) }
+            if (p.view == "album" && Nex.guest == null) IconBtn(R.drawable.i_more_vertical_f, t("Thêm", "More"), tint = th.sub, size = 20.dp) { Ui.dialog = Dialog.AlbumMenu(p.arg, title(p)) }
         }
         if (p.view == "folder" && p.crumbs.size > 1) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -400,7 +442,7 @@ fun Files(p: Place, top: Boolean = true) {
     LaunchedEffect(p) { if (p.items == null && p.seq == 0L) Nex.load(p) }
     Column(Modifier.fillMaxSize().then(if (top) Modifier.statusBarsPadding() else Modifier)) {
         if (top) {
-            if (Nex.sel.isNotEmpty()) SelectBar(p) else SearchPill()
+            if (Nex.sel.isNotEmpty()) SelectBar(p) else if (Nex.guest != null) GuestBar() else SearchPill()
             TitleBar(p)
         }
         PullToRefreshBox(pulled, { pulled = true; Nex.send("sync") }, Modifier.weight(1f)) {
@@ -470,7 +512,7 @@ fun Art(i: Item, icon: androidx.compose.ui.unit.Dp, modifier: Modifier = Modifie
 
 @Composable
 private fun Listing(p: Place, items: List<Item>) {
-    val root = p.view == "folder" && p.arg.isEmpty() && Nex.tab == "files"
+    val root = p.view == "folder" && p.arg.isEmpty() && Nex.tab == "files" && Nex.guest == null
     val dirs = remember(items) { items.filter { it.folder } }
     val files = remember(items) { items.filter { !it.folder } }
     val list = Nex.list
@@ -570,7 +612,7 @@ private fun Line(i: Item, all: List<Item>) {
 
 @Composable
 private fun Empty(p: Place) {
-    val (icon, a, b) = when (p.view) {
+    val (icon, a, b) = if (Nex.guest != null && p.view != "search") Triple(R.drawable.c_people, t("Chưa có file nào", "No files yet"), t("Danh sách đang được tải về, hoặc người chia sẻ vẫn đang đưa file lên.", "The list is still loading, or the owner is still adding files.")) else when (p.view) {
         "photos" -> Triple(R.drawable.c_image, t("Chưa có ảnh hay video", "No photos or videos yet"), t("Bật tự sao lưu để ảnh mới chụp tự lên đây.", "Turn on camera backup and new photos arrive by themselves."))
         "recent" -> Triple(R.drawable.c_history, t("Chưa có gì gần đây", "Nothing recent"), "")
         "starred" -> Triple(R.drawable.c_star, t("Chưa gắn sao mục nào", "Nothing starred"), t("Gắn sao những thứ hay dùng để tìm nhanh.", "Star the things you use often."))
@@ -581,7 +623,7 @@ private fun Empty(p: Place) {
     }
     // Scrollable, so that pulling down to sync works here too.
     LazyVerticalGrid(GridCells.Fixed(1), Modifier.fillMaxSize()) {
-        if (p.view == "folder" && p.arg.isEmpty() && Nex.tab == "files") item {
+        if (p.view == "folder" && p.arg.isEmpty() && Nex.tab == "files" && Nex.guest == null) item {
             Chips(Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
         }
         item {
@@ -589,8 +631,8 @@ private fun Empty(p: Place) {
                 Pic(icon, 84.dp)
                 Txt(a, Modifier.padding(top = 18.dp), size = 18.sp, weight = FontWeight.SemiBold, align = TextAlign.Center)
                 if (b.isNotEmpty()) Txt(b, Modifier.padding(top = 6.dp), color = th.sub, align = TextAlign.Center)
-                if (p.view == "folder") Btn(t("Tải lên", "Upload"), Modifier.padding(top = 22.dp), R.drawable.i_upload) { Ui.sheet = "add" }
-                if (p.view == "photos") Btn(t("Tự sao lưu ảnh", "Back up photos"), Modifier.padding(top = 22.dp), R.drawable.i_camera_f) { Ui.page = "backup" }
+                if (p.view == "folder" && Nex.guest == null) Btn(t("Tải lên", "Upload"), Modifier.padding(top = 22.dp), R.drawable.i_upload) { Ui.sheet = "add" }
+                if (p.view == "photos" && Nex.guest == null) Btn(t("Tự sao lưu ảnh", "Back up photos"), Modifier.padding(top = 22.dp), R.drawable.i_camera_f) { Ui.page = "backup" }
             }
         }
     }

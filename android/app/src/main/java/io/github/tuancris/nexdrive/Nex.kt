@@ -40,6 +40,11 @@ class Transfers(
         return if (all == 0L) 0f else (v.sumOf { it.done }.toDouble() / all).toFloat()
     }
 }
+/** `kind`: 0 Telegram album, 1 NexDrive link, 2 made by somebody else. */
+class Share(
+    val id: String, val kind: Int, val name: String, val link: String, val locked: Boolean, val until: Long, val files: Int, val bytes: Long, val skipped: Int, val ready: Boolean,
+    val done: Int, val total: Int, val doneBytes: Long, val allBytes: Long, val error: String,
+)
 class Note(val ok: Boolean, val text: String, val action: String? = null, val run: () -> Unit = {})
 
 /** A screen with files. It keeps its contents and scroll position while others are on top of it. */
@@ -83,7 +88,13 @@ object Nex {
 
     var phase by mutableStateOf("boot")
     var accounts by mutableStateOf<List<Account>>(emptyList())
+    /** Whose files are on screen: an account, or a share that has been entered. */
     var current by mutableLongStateOf(0)
+    /** The account in use, also while a share is on screen. */
+    var account by mutableLongStateOf(0)
+    /** Name of the share on screen. It is read-only. */
+    var guest by mutableStateOf<String?>(null)
+    var shares by mutableStateOf<List<Share>>(emptyList())
     @Volatile var mobile = false
     var mobileOn by mutableStateOf(false)
     var english by mutableStateOf(systemEnglish())
@@ -169,9 +180,20 @@ object Nex {
             sel.isNotEmpty() -> sel.clear()
             s.size > root -> { s.removeAt(s.lastIndex); reload() }
             tab != "files" -> show("files")
+            guest != null -> leave()
             else -> return false
         }
         return true
+    }
+    fun leave() {
+        send("share_exit")
+        Ui.page = "shares"
+    }
+    /** Copies files of the share on screen into the account's library. */
+    fun keep(ids: List<String>) {
+        send("share_save", "ids" to ids)
+        note(true, "${t("Đang lưu vào thư mục", "Saving to the folder")} “$guest”")
+        sel.clear()
     }
     fun show(to: String) {
         sel.clear()
@@ -346,6 +368,32 @@ object Nex {
                     if (!syncing) syncError = o.str("error")
                 }
             })
+            "shares" -> {
+                val v = o.getJSONArray("items").map {
+                    Share(
+                        it.getString(0), it.getInt(1), it.getString(2), it.getString(3), it.getBoolean(4), it.getLong(5), it.getInt(6), it.getLong(7), it.getInt(8), it.getBoolean(9),
+                        it.getInt(10), it.getInt(11), it.getLong(12), it.getLong(13), it.getString(14),
+                    )
+                };
+                { if (who == account) shares = v }
+            }
+            "shared" -> ({
+                if (who == account) {
+                    Ui.busy = false
+                    Ui.dialog = Dialog.Shared(o.getString("id"))
+                }
+            })
+            "share_pass" -> ({
+                if (who == account) {
+                    Ui.busy = false
+                    Ui.dialog = Dialog.SharePass(o.getString("link"), o.getBoolean("wrong"))
+                }
+            })
+            "share_opened" -> ({
+                Ui.busy = false
+                if (Ui.dialog is Dialog.OpenLink || Ui.dialog is Dialog.SharePass) Ui.dialog = null
+                if (guest != null) Ui.page = null
+            })
             "need_key" -> ({
                 if (who == current) {
                     locked = true
@@ -365,6 +413,9 @@ object Nex {
                 val name = accounts.find { it.id == who }?.name?.takeIf { who != current }
                 if (name == null || !o.getBoolean("ok")) note(o.getBoolean("ok"), if (name == null) o.getString("text") else "$name: ${o.getString("text")}")
                 login.busy = false
+                Ui.busy = false
+                // For example: the owner has to approve first.
+                if (o.getBoolean("ok") && who == account && (Ui.dialog is Dialog.OpenLink || Ui.dialog is Dialog.SharePass)) Ui.dialog = null
             })
             else -> ({})
         }
@@ -379,11 +430,16 @@ object Nex {
         updates = o.getBoolean("updates")
         version = o.getString("version")
         accounts = v
-        transfers.keys.retainAll(v.mapTo(HashSet()) { it.id })
+        val guests = o.getJSONArray("guests").let { a -> List(a.length()) { a.getLong(it) } }
+        transfers.keys.retainAll(v.mapTo(HashSet()) { it.id } + guests)
         watched.keys.retainAll(v.mapTo(HashSet()) { it.id })
         val p = o.getString("phase")
         val who = o.getLong("current")
         if (who != current || p == "main" && phase != "main") reset()
+        val acc = o.getLong("account")
+        if (acc != account) shares = emptyList()
+        account = acc
+        guest = o.str("guest")
         if (p == "login" && phase != "login") login.apply { step = "phone"; busy = false; error = ""; online = false }
         current = who
         phase = p
@@ -403,16 +459,21 @@ object Nex {
     }
 
     private fun side(who: Long, o: JSONObject) {
-        val b = o.getJSONArray("backups").map { Backup(it.getLong(0), it.getString(1), it.getLong(2)) }
-        watched[who] = b.map { it.path }
-        BackupJob.plan(watched.values.any { it.isNotEmpty() }, watched.size >= accounts.size)
+        // Shares have no folders to back up.
+        if (accounts.any { it.id == who }) watch(who, o)
         if (who != current) return
-        backups = b
         albums = o.getJSONArray("albums").map { Album(it.getString(0), it.getString(1), it.getInt(2)) }
         files = o.getLong("files")
         bytes = o.getLong("bytes")
         cats = o.getJSONArray("cats").let { a -> List(a.length()) { a.getLong(it) } }
         encrypted = o.getBoolean("encrypted")
+    }
+
+    private fun watch(who: Long, o: JSONObject) {
+        val b = o.getJSONArray("backups").map { Backup(it.getLong(0), it.getString(1), it.getLong(2)) }
+        watched[who] = b.map { it.path }
+        BackupJob.plan(watched.values.any { it.isNotEmpty() }, watched.size >= accounts.size)
+        if (who == current) backups = b
     }
 
     private fun idle(v: Transfers) {

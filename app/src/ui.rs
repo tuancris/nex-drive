@@ -119,6 +119,21 @@ pub enum Act {
     UpdateCheck,
     UpdateInstall,
     UpdatePage,
+    Shares,
+    ShareAsk,
+    ShareAlbumAsk(Id),
+    ShareKind(bool),
+    ShareFull(bool),
+    ShareDays(u32),
+    ShareApprove(bool),
+    ShareCopy(Id),
+    ShareStopAsk(Id),
+    ShareStop(Id),
+    ShareRetry(Id),
+    ShareOpenAsk,
+    ShareEnter(Id),
+    ShareExit,
+    ShareSave,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -167,6 +182,12 @@ pub enum Modal {
     Info(Item, String),
     /// Comparing a folder on this PC with the library, and the result.
     Check(Box<nex_core::Check>),
+    /// Settings of a new share.
+    Share { ids: Vec<Id>, opts: ShareOpts },
+    /// Its link.
+    Shared(Id),
+    OpenLink,
+    SharePass { link: String, wrong: bool },
 }
 
 pub struct MenuItem {
@@ -262,12 +283,27 @@ pub struct Slot {
     pub transfers: TransferList,
     sync: (bool, Option<String>),
     key_missing: bool,
+    /// `None` until the first transfer list. `Some(true)`: files were left paused last time and the user has not been told.
+    leftover: Option<bool>,
+    pub shares: Vec<ShareInfo>,
 }
 impl Slot {
     fn new(acc: Saved) -> Self {
-        Slot { acc, engine: None, transfers: TransferList::default(), sync: (false, None), key_missing: false }
+        Slot { acc, engine: None, transfers: TransferList::default(), sync: (false, None), key_missing: false, leftover: None, shares: vec![] }
     }
 }
+
+/// A share the user has entered. It keeps running in the background, so that its downloads finish.
+pub struct Guest {
+    pub who: Who,
+    pub share: Id,
+    pub acc: i64,
+    pub name: String,
+    pub engine: Arc<Engine>,
+    pub transfers: TransferList,
+}
+/// Senders of guests are far below the tickets of sign-ins.
+const GUESTS: Who = -1 << 40;
 
 pub struct Ui {
     pub hwnd: HWND,
@@ -283,8 +319,14 @@ pub struct Ui {
     pub slots: Vec<Slot>,
     /// Ticket of the sign-in in progress; messages from cancelled ones are told apart by it.
     ticket: Who,
+    /// The library on screen: the account's own, or a share it has entered.
     pub engine: Option<Arc<Engine>>,
     pub acc: Option<Saved>,
+    pub guests: Vec<Guest>,
+    pub guest: Option<Who>,
+    /// The list of shares is on screen instead of files.
+    pub sharing: bool,
+    pub share_scroll: f32,
     pub demo: bool,
     /// Accounts the user asked to sign out of, as opposed to sessions revoked from elsewhere.
     leaving: HashSet<i64>,
@@ -380,6 +422,10 @@ impl Ui {
             ticket: -1,
             engine: None,
             acc: None,
+            guests: vec![],
+            guest: None,
+            sharing: false,
+            share_scroll: 0.0,
             demo,
             leaving: HashSet::new(),
             update: update::State::Idle,
@@ -498,13 +544,64 @@ impl Ui {
     }
 
     /// Puts an account on screen. The previous one keeps working in the background.
-    fn activate(&mut self, id: i64) {
+    pub fn activate(&mut self, id: i64) {
         let Some(s) = self.slots.iter().find(|s| s.acc.id == id && s.engine.is_some()) else { return };
         self.engine = s.engine.clone();
         self.acc = Some(s.acc.clone());
+        self.guest = None;
         self.transfers = s.transfers.clone();
         self.sync = s.sync.clone();
         self.key_missing = s.key_missing;
+        self.clean();
+        self.send(Cmd::Refresh);
+        if self.cfg.current != id {
+            self.cfg.current = id;
+            self.cfg.save();
+        }
+        if self.key_missing {
+            self.ask_key(false);
+        }
+        self.show_leftover();
+        let f = std::mem::take(&mut self.start_files);
+        self.upload(f, String::new());
+    }
+    /// Puts a share on screen, starting it if necessary.
+    fn enter(&mut self, share: Id) {
+        let Some(acc) = self.acc.as_ref().map(|a| a.id) else { return };
+        let Some(s) = self.slots.iter().find(|s| s.acc.id == acc) else { return };
+        let name = s.engine.as_ref().and_then(|e| e.inner.store.share(&share).ok().flatten()).map_or(String::new(), |s| s.name);
+        if !self.guests.iter().any(|g| g.share == share && g.acc == acc) {
+            let who = self.guests.iter().map(|g| g.who).min().unwrap_or(GUESTS) - 1;
+            let Some(main) = &s.engine else { return };
+            match account::guest(main, &self.post, who, &share) {
+                Ok(engine) => self.guests.push(Guest { who, share: share.clone(), acc, name: String::new(), engine, transfers: Default::default() }),
+                Err(e) => return self.toast(false, &e.to_string(), None),
+            }
+        }
+        let Some(g) = self.guests.iter_mut().find(|g| g.share == share && g.acc == acc) else { return };
+        g.name = name;
+        self.engine = Some(g.engine.clone());
+        self.guest = Some(g.who);
+        self.transfers = g.transfers.clone();
+        self.sync = (false, None);
+        self.key_missing = false;
+        self.clean();
+        self.send(Cmd::Refresh);
+        self.send(Cmd::Sync);
+    }
+    /// Shares of the account on screen.
+    pub fn shares(&self) -> &[ShareInfo] {
+        let id = self.acc.as_ref().map(|a| a.id);
+        self.slots.iter().find(|s| Some(s.acc.id) == id).map_or(&[], |s| &s.shares)
+    }
+    /// The account's own engine, also while a share is on screen.
+    pub fn home(&self) -> Option<Arc<Engine>> {
+        let id = self.acc.as_ref().map(|a| a.id);
+        self.slots.iter().find(|s| Some(s.acc.id) == id)?.engine.clone()
+    }
+
+    /// Starts over with an empty screen for another library.
+    fn clean(&mut self) {
         self.login = None;
         self.busy = false;
         self.panel = false;
@@ -523,19 +620,22 @@ impl Ui {
         self.search.set("");
         self.screen = Screen::Main;
         self.set_view(View::Folder(String::new()), 0.0);
-        self.send(Cmd::Refresh);
-        if self.cfg.current != id {
-            self.cfg.current = id;
-            self.cfg.save();
+    }
+    /// Opens the transfer panel once when the app starts with files that were paused before it was closed.
+    fn show_leftover(&mut self) {
+        let Some(id) = self.acc.as_ref().map(|a| a.id) else { return };
+        if let Some(s) = self.slots.iter_mut().find(|s| s.acc.id == id)
+            && s.leftover == Some(true)
+        {
+            s.leftover = Some(false);
+            self.panel = true;
         }
-        if self.key_missing {
-            self.ask_key(false);
-        }
-        let f = std::mem::take(&mut self.start_files);
-        self.upload(f, String::new());
     }
     fn is_active(&self, who: Who) -> bool {
-        self.acc.as_ref().is_some_and(|a| a.id == who)
+        self.guest.or(self.acc.as_ref().map(|a| a.id)) == Some(who)
+    }
+    fn is_account(&self, id: i64) -> bool {
+        self.acc.as_ref().is_some_and(|a| a.id == id)
     }
     /// Another account can be shown, so signing in may be cancelled.
     pub fn can_return(&self) -> bool {
@@ -544,7 +644,11 @@ impl Ui {
 
     /// Files handed over by a second launch of the app or by "Send to".
     pub fn receive(&mut self, f: Vec<PathBuf>) {
-        if self.engine.is_some() { self.upload(f, String::new()) } else { self.start_files.extend(f) }
+        match self.home() {
+            Some(e) if f.is_empty() => drop(e),
+            Some(e) => e.send(Cmd::Upload { paths: f, parent: String::new() }),
+            None => self.start_files.extend(f),
+        }
     }
     pub fn send_all(&self, c: Cmd) {
         for e in self.slots.iter().filter_map(|s| s.engine.as_ref()) {
@@ -553,7 +657,8 @@ impl Ui {
     }
     /// (files waiting or moving, files paused) over all accounts.
     pub fn load(&self) -> (usize, usize) {
-        let sum = |f: fn(&TransferList) -> usize| self.slots.iter().map(|s| f(&s.transfers)).sum();
+        let all = || self.slots.iter().map(|s| &s.transfers).chain(self.guests.iter().map(|g| &g.transfers));
+        let sum = |f: fn(&TransferList) -> usize| all().map(f).sum();
         (sum(|l| (l.active + l.queued) as usize), sum(|l| l.paused as usize))
     }
 
@@ -575,7 +680,7 @@ impl Ui {
             e.send(c)
         }
     }
-    fn ops(&self, o: Vec<Op>) {
+    pub fn ops(&self, o: Vec<Op>) {
         self.send(Cmd::Do(o))
     }
     pub fn toast(&mut self, ok: bool, text: &str, act: Option<(String, Act)>) {
@@ -716,12 +821,25 @@ impl Ui {
         let here = self.is_active(who);
         let many = self.slots.len() > 1;
         let hidden = !win::visible(self.hwnd);
+        if let Some(g) = self.guests.iter_mut().find(|g| g.who == who) {
+            if let Event::Transfers(l) = e {
+                let was = g.transfers.active + g.transfers.queued;
+                g.transfers = l.clone();
+                if was > 0 && l.active + l.queued == 0 && l.paused == 0 && !here {
+                    let text = format!("{}: {}", g.name, if l.failed > 0 { t("có file lỗi", "some files failed") } else { t("đã tải xong", "download finished") });
+                    self.toast(l.failed == 0, &text, None);
+                }
+                win::tray_tip(self.hwnd, self.load());
+            }
+            return !matches!(e, Event::LoggedOut);
+        }
         let Some(s) = self.slots.iter_mut().find(|s| s.acc.id == who) else { return false };
         let name = s.acc.name.clone();
         match e {
             Event::Transfers(l) => {
                 let was = s.transfers.active + s.transfers.queued;
                 s.transfers = l.clone();
+                s.leftover.get_or_insert(was == 0 && l.active + l.queued == 0 && l.paused > 0);
                 if was > 0 && l.active + l.queued == 0 && l.paused == 0 {
                     let title = if many { format!("NexDrive · {name}") } else { "NexDrive".into() };
                     let text = if l.failed > 0 {
@@ -735,7 +853,7 @@ impl Ui {
                         self.toast(l.failed == 0, &format!("{name}: {text}"), None);
                     }
                 }
-                win::tray_tip(self.hwnd, self.load().0);
+                win::tray_tip(self.hwnd, self.load());
             }
             Event::Sync { busy, error } => s.sync = (*busy, error.clone().or(if *busy { s.sync.1.take() } else { None })),
             Event::NeedKey(_) => {
@@ -743,6 +861,7 @@ impl Ui {
                 s.sync = (false, Some(t("Kho đang khoá", "Vault locked").into()));
             }
             Event::KeyReady => s.key_missing = false,
+            Event::Shares(v) => s.shares = v.clone(),
             Event::Toast { ok: false, text } if !here => self.toast(false, &format!("{name}: {text}"), None),
             Event::LoggedOut => {
                 self.logged_out(who);
@@ -754,12 +873,14 @@ impl Ui {
     }
 
     fn logged_out(&mut self, id: i64) {
-        let here = self.is_active(id);
+        let here = self.is_account(id);
         let asked = self.leaving.remove(&id);
         let name = self.slots.iter().find(|s| s.acc.id == id).map_or(String::new(), |s| s.acc.name.clone());
         // Dropping the last handle stops the engine and closes its database.
         self.slots.retain(|s| s.acc.id != id);
+        self.guests.retain(|g| g.acc != id);
         if here {
+            self.guest = None;
             self.engine = None;
             self.acc = None;
         }
@@ -825,6 +946,7 @@ impl Ui {
                     self.toast(true, t("Đã truyền xong mọi file", "All transfers finished"), None);
                 }
                 self.transfers = l;
+                self.show_leftover();
             }
             Event::Folders(f) => {
                 if let Some(Modal::Move { ids, rows, .. }) = &mut self.modal {
@@ -888,8 +1010,23 @@ impl Ui {
                     self.modal = None;
                 }
             }
+            Event::Shared(s) => {
+                self.busy = false;
+                self.modal = Some(Modal::Shared(s.id));
+                self.focus = Field::None;
+            }
+            Event::SharePass { link, wrong } => {
+                self.busy = false;
+                self.fa = Edit::new(t("Mật khẩu của link", "Password of the link")).secret();
+                self.focus = Field::A;
+                self.modal = Some(Modal::SharePass { link, wrong });
+            }
+            Event::ShareOpened(id) => self.enter(id),
             Event::Toast { ok, text } => {
                 self.busy = false;
+                if ok && matches!(self.modal, Some(Modal::OpenLink | Modal::SharePass { .. })) {
+                    self.modal = None;
+                }
                 self.toast(ok, &text, None)
             }
             Event::Thumbs => self.thumbs.retain(|_, t| !matches!(t.0, Thumb::No)),
@@ -900,7 +1037,7 @@ impl Ui {
                     **m = c;
                 }
             }
-            Event::Thumb { .. } | Event::Medium { .. } | Event::Saved(_) | Event::LoggedOut => {}
+            Event::Thumb { .. } | Event::Medium { .. } | Event::Saved(_) | Event::Shares(_) | Event::LoggedOut => {}
         }
     }
 
@@ -913,11 +1050,14 @@ impl Ui {
 
     pub fn reload(&mut self) {
         self.seq += 1;
+        if self.sharing {
+            return; // no files behind the list, so no key can reach them
+        }
         self.send(Cmd::List { seq: self.seq, view: self.view.clone(), sort: self.sort, desc: self.desc });
     }
 
     fn go(&mut self, v: View) {
-        if v == self.view {
+        if v == self.view && !self.sharing {
             return;
         }
         if !matches!(self.view, View::Search(_)) {
@@ -928,8 +1068,9 @@ impl Ui {
         }
         self.set_view(v, 0.0);
     }
-    fn set_view(&mut self, v: View, y: f32) {
+    pub fn set_view(&mut self, v: View, y: f32) {
         self.view = v;
+        self.sharing = false;
         self.sel.clear();
         self.cur = None;
         self.anchor = 0;
@@ -968,7 +1109,17 @@ impl Ui {
             self.menu = None;
         }
         let ids = self.targets();
+        if self.guest.is_some() {
+            match a {
+                // A share can be looked at, but not changed.
+                Act::Star(_) | Act::Trash | Act::Rename | Act::MoveAsk | Act::AlbumAsk | Act::NewFolder | Act::NewAlbum | Act::UploadFiles | Act::UploadFolder | Act::CheckAsk | Act::ShareAsk => return,
+                Act::Settings | Act::AccountMenu | Act::KeyAsk | Act::LogoutAsk => self.act(Act::ShareExit),
+                _ => {}
+            }
+        }
         match a {
+            Act::Shares | Act::ShareAsk | Act::ShareAlbumAsk(_) | Act::ShareKind(_) | Act::ShareFull(_) | Act::ShareDays(_) | Act::ShareApprove(_) | Act::ShareCopy(_)
+            | Act::ShareStopAsk(_) | Act::ShareStop(_) | Act::ShareRetry(_) | Act::ShareOpenAsk | Act::ShareEnter(_) | Act::ShareExit | Act::ShareSave => self.share_act(a, ids),
             Act::Nothing | Act::Scroll | Act::Item(_) | Act::Blank | Act::ViewerArea | Act::ViewerBar | Act::CloseMenu => {}
             Act::Min => win::show(self.hwnd, win::Show::Min),
             Act::Max => win::show(self.hwnd, win::Show::Toggle),
@@ -1019,6 +1170,10 @@ impl Ui {
                 self.cfg.list = !self.cfg.list;
                 self.cfg.save();
             }
+            // Nothing can be added to somebody else's share.
+            Act::NewMenu if self.guest.is_some() => {
+                self.menu = Some(Menu { x: 14.0, y: TB + 56.0, items: vec![mi(UPLOAD, t("Lưu vào kho của tôi", "Save to my library"), Act::ShareSave)] });
+            }
             Act::NewMenu => {
                 self.menu = Some(Menu {
                     x: 14.0,
@@ -1062,6 +1217,7 @@ impl Ui {
                     x: self.m.0,
                     y: self.m.1,
                     items: vec![
+                        mi(icons::SHARE, t("Chia sẻ…", "Share…"), Act::ShareAlbumAsk(id.clone())),
                         mi('\u{E8AC}', t("Đổi tên", "Rename"), Act::AlbumRename(id.clone())),
                         md('\u{E74D}', &format!("{} “{name}”", t("Xoá bộ sưu tập", "Delete collection")), Act::AlbumDel(id)),
                     ],
@@ -1382,6 +1538,9 @@ impl Ui {
         }
     }
     pub fn upload(&mut self, paths: Vec<PathBuf>, parent: Id) {
+        if self.guest.is_some() {
+            return;
+        }
         if !paths.is_empty() && self.engine.is_some() {
             self.send(Cmd::Upload { paths, parent });
         }
@@ -1392,7 +1551,7 @@ impl Ui {
         self.focus = Field::A;
         self.modal = Some(m);
     }
-    fn confirm(&mut self, title: &str, body: &str, yes: &str, act: Act) {
+    pub fn confirm(&mut self, title: &str, body: &str, yes: &str, act: Act) {
         self.modal = Some(Modal::Confirm { title: title.into(), body: body.into(), yes: yes.into(), act });
     }
 
@@ -1416,6 +1575,9 @@ impl Ui {
                 self.send(Cmd::SetKey(self.fa.get()));
             }
             return;
+        }
+        if matches!(self.modal, Some(Modal::Share { .. } | Modal::OpenLink | Modal::SharePass { .. })) {
+            return self.share_submit();
         }
         self.focus = Field::None;
         match self.modal.take() {
@@ -1452,7 +1614,7 @@ impl Ui {
             }
         }
     }
-    fn close_viewer(&mut self) {
+    pub fn close_viewer(&mut self) {
         // Nobody waits for the rest of this file anymore. What is here already is kept.
         if let Some(v) = self.viewer.take()
             && !v.full
@@ -1558,6 +1720,16 @@ impl Ui {
             v.push(None);
             v.push(mi('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)));
             v.push(mi('\u{E838}', t("Tải xuống vào…", "Download to…"), Act::Download(true)));
+            if self.guest.is_some() {
+                v.push(mi(UPLOAD, t("Lưu vào kho của tôi", "Save to my library"), Act::ShareSave));
+                if one {
+                    v.push(None);
+                    v.push(mi('\u{E946}', t("Chi tiết", "Details"), Act::Info));
+                }
+                self.menu = Some(Menu { x: self.m.0, y: self.m.1, items: v });
+                return;
+            }
+            v.push(mi(icons::SHARE, t("Chia sẻ…", "Share…"), Act::ShareAsk));
             if one && first.is_folder() {
                 v.push(mi('\u{E930}', t("So với thư mục trên máy…", "Compare with a folder on this PC…"), Act::CheckAsk));
             }
@@ -1598,6 +1770,9 @@ impl Ui {
     }
 
     fn drop_ops(&self, a: &Act, ids: Vec<Id>) -> Option<Vec<Op>> {
+        if self.guest.is_some() {
+            return None;
+        }
         Some(match a {
             Act::Nav(View::Folder(f)) if *f != self.here() || !matches!(self.view, View::Folder(_)) => {
                 vec![Op::Move { ids, parent: f.clone() }]
@@ -1843,6 +2018,8 @@ impl Ui {
             self.modal_scroll = (self.modal_scroll - d * 90.0).max(0.0);
         } else if self.panel && self.panel_rect().has(self.m.0, self.m.1) {
             self.panel_scroll = (self.panel_scroll - d * 80.0).max(0.0);
+        } else if self.sharing && self.m.0 >= SW {
+            self.share_scroll = (self.share_scroll - d * 90.0).max(0.0);
         } else if self.m.0 < SW {
             self.side_scroll = (self.side_scroll - d * 60.0).max(0.0);
         } else {
@@ -1972,7 +2149,7 @@ impl Ui {
         if self.modal.is_some() {
             match k {
                 ESC => self.act(Act::CloseModal),
-                ENTER if !matches!(self.modal, Some(Modal::Settings | Modal::Info(..) | Modal::Album(_))) => self.submit(),
+                ENTER if !matches!(self.modal, Some(Modal::Settings | Modal::Info(..) | Modal::Album(_) | Modal::Shared(_))) => self.submit(),
                 _ => {}
             }
             return;
@@ -2336,7 +2513,7 @@ impl Ui {
         self.g.line(SW, 0.0, SW, self.h, th.line.a(0.7), 1.0);
         self.sidebar();
         self.topbar();
-        self.body();
+        if self.sharing { self.draw_shares() } else { self.body() }
         if self.panel && self.has_transfers() {
             self.draw_panel();
         }
@@ -2353,10 +2530,10 @@ impl Ui {
         }
     }
 
-    fn nav(&mut self, y: f32, icon: char, s: &str, v: View, tail: &str, col: Option<C>) {
+    pub fn nav(&mut self, y: f32, icon: char, s: &str, v: View, tail: &str, col: Option<C>) {
         let th = self.th;
         let q = r(10.0, y, SW - 20.0, 34.0);
-        let on = self.view == v || (matches!(self.view, View::Folder(_)) && v == View::Folder(String::new()));
+        let on = !self.sharing && self.view == v || (!self.sharing && matches!(self.view, View::Folder(_)) && v == View::Folder(String::new()));
         let a = Act::Nav(v);
         let dropping = self.drag == Drag::Items && self.hot(q) && self.drop_ops(&a, vec![]).is_some();
         if on || dropping {
@@ -2375,6 +2552,9 @@ impl Ui {
         let th = self.th;
         self.logo(r(14.0, 10.0, 26.0, 26.0));
         self.g.text("NexDrive", r(50.0, 10.0, 130.0, 26.0), 15.0, Wt::Bold, Al::L, th.text);
+        if self.guest.is_some() {
+            return self.guest_sidebar();
+        }
         self.button(r(14.0, TB + 8.0, SW - 28.0, 40.0), Some('\u{E710}'), t("Mới", "New"), true, false, Act::NewMenu);
         let mut y = TB + 62.0;
         for (i, s, v) in [
@@ -2386,6 +2566,11 @@ impl Ui {
         ] {
             self.nav(y, i, s, v, "", None);
             y += 36.0;
+            // Between what is on top and what is out of the way.
+            if s == t("Gắn sao", "Starred") {
+                self.shares_nav(y);
+                y += 36.0;
+            }
         }
         y += 14.0;
         self.g.text(t("Bộ sưu tập", "Collections"), r(20.0, y, 150.0, 24.0), 12.0, Wt::Semi, Al::L, th.sub);
@@ -2510,18 +2695,25 @@ impl Ui {
         self.icon_btn(r(x, 8.0, 32.0, 32.0), i, &tip, Act::Sync, col);
         if self.has_transfers() {
             x -= 38.0;
-            let n = self.transfers.active + self.transfers.queued;
+            // Files on the move in blue. When everything stands still, the paused ones in amber.
+            let (left, paused) = (self.transfers.active + self.transfers.queued, self.transfers.paused);
+            let still = left == 0 && paused > 0;
+            let n = if still { paused } else { left };
             let c = if self.transfers.failed > 0 { th.danger } else { th.text };
-            self.icon_btn(r(x, 8.0, 32.0, 32.0), '\u{E8AB}', t("Truyền file", "Transfers"), Act::Panel, c);
+            let tip = if still { paused_text(paused) } else { t("Truyền file", "Transfers").into() };
+            self.icon_btn(r(x, 8.0, 32.0, 32.0), '\u{E8AB}', &tip, Act::Panel, c);
             if n > 0 {
                 let s = if n > 99 { "99+".into() } else { n.to_string() };
                 let w = self.g.width(&s, 10.0, Wt::Bold) + 9.0;
                 let b = r(x + 32.0 - w * 0.6, 6.0, w, 15.0);
-                self.g.round(b, 7.5, th.accent);
-                self.g.text(&s, b, 10.0, Wt::Bold, Al::C, C(0xFFFFFF, 1.0));
+                self.g.round(b, 7.5, if still { th.star } else { th.accent });
+                self.g.text(&s, b, 10.0, Wt::Bold, Al::C, if still { C(0x2A1C00, 1.0) } else { C(0xFFFFFF, 1.0) });
             }
         }
 
+        if self.sharing {
+            return self.shares_bar();
+        }
         // Breadcrumbs.
         let y = TB;
         let mut x = SW + 16.0;
@@ -2531,6 +2723,7 @@ impl Ui {
             x += 40.0;
         }
         let title = match &self.view {
+            View::Folder(_) if self.guest.is_some() => self.guest_name(),
             View::Folder(_) => t("Tất cả file", "All files").to_string(),
             View::Photos => t("Ảnh & video", "Photos & videos").into(),
             View::Recent => t("Gần đây", "Recent").into(),
@@ -2726,6 +2919,14 @@ impl Ui {
 
     fn empty(&mut self, c: R) {
         let th = self.th;
+        if self.guest.is_some() && matches!(self.view, View::Folder(_)) {
+            let (busy, err) = self.sync.clone();
+            let s = err.unwrap_or_else(|| if busy { t("Đang mở…", "Opening…") } else { t("Không có gì ở đây", "Nothing here") }.into());
+            let y = c.y + c.h * 0.32;
+            self.g.icon(icons::PEOPLE, r(c.x, y - 44.0, c.w, 88.0), 72.0, th.accent);
+            self.say(r(c.x, y + 62.0, c.w, 28.0), &s);
+            return self.g.text(&s, r(c.x, y + 62.0, c.w, 28.0), 16.0, Wt::Semi, Al::C, th.text);
+        }
         let (icon, a, b) = match &self.view {
             View::Folder(_) => (
                 UPLOAD,
@@ -2906,6 +3107,7 @@ impl Ui {
             vec![
                 ('\u{E8C8}', t("Sao chép (Ctrl+C)", "Copy (Ctrl+C)"), Act::Copy(false)),
                 ('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)),
+                (icons::SHARE, t("Chia sẻ", "Share"), Act::ShareAsk),
                 if starred {
                     ('\u{E735}', t("Bỏ gắn sao", "Unstar"), Act::Star(false))
                 } else {
@@ -2916,6 +3118,10 @@ impl Ui {
                 ('\u{E74D}', t("Chuyển vào thùng rác", "Move to trash"), Act::Trash),
             ]
         };
+        if self.guest.is_some() {
+            v.truncate(2);
+            v.push((UPLOAD, t("Lưu vào kho của tôi", "Save to my library"), Act::ShareSave));
+        }
         v.push(('\u{E8BB}', t("Bỏ chọn", "Clear selection"), Act::Unselect));
         let lw = self.g.width(&label, 13.5, Wt::Semi) + 30.0;
         let w = lw + v.len() as f32 * 40.0 + 10.0;
@@ -2957,7 +3163,7 @@ impl Ui {
         } else if l.failed > 0 {
             format!("{} {}", l.failed, t("file lỗi", "failed"))
         } else if l.paused > 0 {
-            format!("{} {}", l.paused, t("file đang tạm dừng", "paused"))
+            paused_text(l.paused)
         } else {
             t("Đã xong", "All done").into()
         };
@@ -2969,10 +3175,16 @@ impl Ui {
             x -= 34.0;
             self.icon_btn(r(x, q.y + 8.0, 32.0, 32.0), '\u{E75C}', t("Xoá mục đã xong", "Clear finished"), Act::ClearDone, th.sub);
         }
+        // With nothing moving, going on is the one thing to do here, so it gets a real button.
+        if left == 0 && l.paused > 0 {
+            let s = t("Tiếp tục", "Resume");
+            let w = self.g.width(s, 13.5, Wt::Semi) + 46.0;
+            self.button(r(x - w - 6.0, q.y + 9.0, w, 30.0), Some('\u{E768}'), s, true, false, Act::Resume(None));
+        }
         x -= 34.0;
         if left > 0 {
             self.icon_btn(r(x, q.y + 8.0, 32.0, 32.0), '\u{E769}', t("Tạm dừng tất cả", "Pause all"), Act::Pause(None), th.sub);
-        } else if l.paused + l.failed > 0 {
+        } else if l.paused == 0 && l.failed > 0 {
             self.icon_btn(r(x, q.y + 8.0, 32.0, 32.0), '\u{E768}', t("Tiếp tục tất cả", "Resume all"), Act::Resume(None), th.sub);
         }
         let area = r(q.x, q.y + 48.0, q.w, q.h - 54.0);
@@ -3158,7 +3370,10 @@ pub fn date(ts: i64) -> String {
     let (y, m, d) = civil(ts);
     format!("{d:02}/{m:02}/{y}")
 }
-/// Date and time of day.
+/// "3 files paused".
+pub fn paused_text(n: u32) -> String {
+    format!("{n} {}", t("file đang tạm dừng", if n == 1 { "file paused" } else { "files paused" }))
+}
 /// Telegram wants a pause of this many seconds.
 pub fn rest(secs: i64) -> String {
     if secs < 60 {
@@ -3167,6 +3382,7 @@ pub fn rest(secs: i64) -> String {
     let s = stamp(now() + secs);
     format!("{} {}", t("Telegram cho nghỉ, tự chạy tiếp lúc", "Telegram break, continues at"), &s[s.len() - 5..])
 }
+/// Date and time of day.
 pub fn stamp(ts: i64) -> String {
     let s = (ts + win::tz_offset()).rem_euclid(86400);
     format!("{} {:02}:{:02}", date(ts), s / 3600, s / 60 % 60)

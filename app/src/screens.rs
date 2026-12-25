@@ -11,7 +11,7 @@ const WHITE: C = C(0xFFFFFF, 1.0);
 const API_URL: &str = "https://my.telegram.org/apps";
 
 impl Ui {
-    fn input(&mut self, q: R, f: Field) {
+    pub fn input(&mut self, q: R, f: Field) {
         let (on, c, th) = (self.focus == f, self.caret(), self.th);
         let e = if f == Field::A { &mut self.fa } else { &mut self.fb };
         e.draw(&mut self.g, &th, q, on, c);
@@ -291,29 +291,32 @@ impl Ui {
         }
         self.g.fill(r(0.0, 0.0, self.w, 52.0), C(0x07090D, 0.75));
         self.icon_btn(r(12.0, 9.0, 34.0, 34.0), '\u{E72B}', t("Đóng (Esc)", "Close (Esc)"), Act::ViewerClose, WHITE);
-        self.g.text(&it.name, r(58.0, 7.0, self.w - 460.0, 20.0), 14.0, Wt::Semi, Al::L, WHITE);
-        self.say(r(58.0, 7.0, self.w - 460.0, 37.0), &it.name);
+        self.g.text(&it.name, r(58.0, 7.0, self.w - 500.0, 20.0), 14.0, Wt::Semi, Al::L, WHITE);
+        self.say(r(58.0, 7.0, self.w - 500.0, 37.0), &it.name);
         let mut s = format!("{} · {}", human(it.size), stamp(it.created));
         if !note.is_empty() {
             s += &format!(" · {note}");
         }
-        self.g.text(&s, r(58.0, 27.0, self.w - 460.0, 17.0), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 0.65));
+        self.g.text(&s, r(58.0, 27.0, self.w - 500.0, 17.0), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 0.65));
         let star = if it.starred {
             ('\u{E735}', t("Bỏ gắn sao", "Unstar"), Act::Star(false))
         } else {
             ('\u{E734}', t("Gắn sao", "Star"), Act::Star(true))
         };
-        for (i, (g, s, a)) in [
+        let mut tools = vec![
             ('\u{E74D}', t("Chuyển vào thùng rác", "Move to trash"), Act::Trash),
             ('\u{E93C}', t("Thêm vào bộ sưu tập", "Add to collection"), Act::AlbumAsk),
             star,
+            (icons::SHARE, t("Chia sẻ", "Share"), Act::ShareAsk),
             ('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)),
             ('\u{E8C8}', t("Sao chép (Ctrl+C)", "Copy (Ctrl+C)"), Act::Copy(false)),
             ('\u{E8E5}', t("Mở bằng app khác", "Open with another app"), Act::ViewerOpen),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        if self.guest.is_some() {
+            tools.drain(..4);
+            tools.insert(0, (UPLOAD, t("Lưu vào kho của tôi", "Save to my library"), Act::ShareSave));
+        }
+        for (i, (g, s, a)) in tools.into_iter().enumerate() {
             self.icon_btn(r(self.w - 56.0 - i as f32 * 40.0, 9.0, 34.0, 34.0), g, s, a, WHITE);
         }
         if is_doc {
@@ -324,7 +327,7 @@ impl Ui {
             .into_iter()
             .enumerate()
             {
-                self.icon_btn(r(self.w - 308.0 - i as f32 * 40.0, 9.0, 34.0, 34.0), g, s, a, WHITE);
+                self.icon_btn(r(self.w - 348.0 - i as f32 * 40.0, 9.0, 34.0, 34.0), g, s, a, WHITE);
             }
         }
         let y = self.h / 2.0 - 24.0;
@@ -352,7 +355,7 @@ impl Ui {
         self.pop_clip();
     }
 
-    fn card(&mut self, w: f32, h: f32, title: &str) -> R {
+    pub fn card(&mut self, w: f32, h: f32, title: &str) -> R {
         let th = self.th;
         let (w, h) = (w.min(self.w - 32.0), h.min(self.h - 32.0));
         let q = r((self.w - w) / 2.0, (self.h - h) / 2.0, w, h);
@@ -364,7 +367,7 @@ impl Ui {
         self.say(r(q.x + 24.0, q.y + 16.0, q.w - 80.0, 32.0), title);
         q
     }
-    fn buttons(&mut self, q: R, yes: &str, danger: bool) {
+    pub fn buttons(&mut self, q: R, yes: &str, danger: bool) {
         let w = self.g.width(yes, 13.5, Wt::Semi) + 44.0;
         let y = q.bottom() - 58.0;
         self.button(r(q.right() - 24.0 - w, y, w, 38.0), None, yes, !danger, danger, Act::Ok);
@@ -481,6 +484,10 @@ impl Ui {
                 self.button(r(q.right() - 114.0, q.bottom() - 58.0, 90.0, 38.0), None, t("Đóng", "Close"), true, false, Act::CloseModal);
             }
             Modal::Check(c) => self.check(c),
+            Modal::Share { opts, ids } => self.share_form(opts, ids.len()),
+            Modal::Shared(id) => self.share_link(id),
+            Modal::OpenLink => self.share_open_form(),
+            Modal::SharePass { wrong, .. } => self.share_pass_form(*wrong),
             Modal::Settings => self.settings(),
         }
         // Actions only run on mouse release, so putting the dialog back is safe.
@@ -711,7 +718,7 @@ impl Ui {
         self.pop_clip();
     }
 
-    fn switch(&mut self, q: R, s: &str, on: bool, act: Act) {
+    pub fn switch(&mut self, q: R, s: &str, on: bool, act: Act) {
         let th = self.th;
         if self.hot(q) {
             self.g.round(r(q.x - 8.0, q.y, q.w + 16.0, q.h), 8.0, th.hover);
@@ -723,7 +730,7 @@ impl Ui {
         self.ctl(q, act, Role::Switch, s, Some(on));
     }
 
-    fn choice(&mut self, x: f32, y: f32, opts: &[(&str, bool, Act)]) {
+    pub fn choice(&mut self, x: f32, y: f32, opts: &[(&str, bool, Act)]) {
         let th = self.th;
         let ws: Vec<f32> = opts.iter().map(|o| self.g.width(o.0, 13.0, Wt::Semi) + 26.0).collect();
         let all = r(x, y, ws.iter().sum::<f32>() + 6.0, 36.0);

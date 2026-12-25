@@ -42,7 +42,7 @@ impl Inner {
     }
 
     /// Reads any range of a message.
-    async fn span(&self, msg: i32, from: u64, len: u64) -> Result<Vec<u8>> {
+    pub(crate) async fn span(&self, msg: i32, from: u64, len: u64) -> Result<Vec<u8>> {
         const K: u64 = 1024;
         const M: u64 = 1 << 20;
         let (start, end) = (from / K * K, from + len);
@@ -239,6 +239,7 @@ impl Inner {
             big: body.len() > 10 << 20,
             name: "nexdrive-previews.bin".into(),
             mime: "application/octet-stream".into(),
+            look: Look::File,
         };
         for (i, b) in body.chunks(WIRE_CHUNK as usize).enumerate() {
             self.call(Kind::Data, || self.remote.save_part(up.file_id, i as i32, parts, up.big, b.to_vec())).await?;

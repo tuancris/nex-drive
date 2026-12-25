@@ -112,9 +112,11 @@ fn wide<const N: usize>(s: &str) -> [u16; N] {
 fn tray_data(h: HWND, flags: NOTIFY_ICON_DATA_FLAGS) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1, uFlags: flags, ..Default::default() }
 }
-thread_local!(static TIP: Cell<usize> = const { Cell::new(0) });
-fn tip_text(left: usize) -> String {
+thread_local!(static TIP: Cell<(usize, usize)> = const { Cell::new((0, 0)) });
+/// `(files waiting or moving, files paused)`.
+fn tip_text((left, paused): (usize, usize)) -> String {
     match left {
+        0 if paused > 0 => format!("NexDrive · {}", crate::ui::paused_text(paused as u32)),
         0 => "NexDrive".into(),
         1 => format!("NexDrive · {}", t("còn 1 file", "1 file left")),
         n => format!("NexDrive · {}", t("còn {} file", "{} files left").replace("{}", &n.to_string())),
@@ -138,10 +140,10 @@ pub fn tray(h: HWND, on: bool) {
         }
     }
 }
-pub fn tray_tip(h: HWND, left: usize) {
-    if TIP.replace(left) != left {
+pub fn tray_tip(h: HWND, load: (usize, usize)) {
+    if TIP.replace(load) != load {
         let mut d = tray_data(h, NIF_TIP);
-        d.szTip = wide(&tip_text(left));
+        d.szTip = wide(&tip_text(load));
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
         }

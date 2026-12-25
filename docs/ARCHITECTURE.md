@@ -113,6 +113,27 @@ nex-drive/
 - Still visible to others: the number, size and timing of files. Files uploaded before encryption was turned on stay in plaintext.
 - A device without the key stops syncing and never sends plaintext.
 
+## 8. Sharing
+
+Every share is a private channel of its own. Its description contains `nexdrive-share-v1`; the vault's contains `nexdrive-vault-v1`. Before a channel is deleted its description is read again, and anything that is not marked as a share is refused.
+
+**Album**, for Telegram apps:
+
+- Photos are posted as Telegram photos made from the 1600 px previews, or as original files. MP4 and MOV videos are posted as playable videos. Unencrypted files that fit one message are posted by reference, without uploading them again.
+- Files are posted in groups of up to 10, with a text message in front of every folder.
+
+**Link**, for NexDrive:
+
+- The link is `https://t.me/+<invite>#nx1k<secret>`, or `#nx1p<secret><check>` with a password. The secret is 32 random bytes; with a password, the share key also depends on Argon2id(password). The check lets the app notice a wrong password.
+- Encrypted files are posted by reference. Files that are not encrypted in the vault are encrypted for the share and uploaded.
+- A list sealed with the share key comes last: the folder tree, message IDs and one key per file. The vault's master key is never part of a share.
+- The recipient joins the channel and gets a second, read-only engine with its own folder. Everything in the list is treated as untrusted input.
+- Saving to one's own library posts the files by reference and records their keys in the journal (`fk`), so nothing is downloaded.
+
+Shares are journal entries (`sh`, `sd`), so all devices of an account list them. Only the device that created a share posts its files. `random_id`s are derived from the share and the file, so an interrupted share continues without posting anything twice.
+
+Limits: expiry only blocks new members. Versions before 0.6 skip these journal entries, and a snapshot written by one of them does not contain shares or file keys.
+
 ## The Windows app around the core
 
 - **Accounts:** one engine, database and session per account under `accounts/<id>`. All engines run; the UI shows one of them.
@@ -139,7 +160,7 @@ nex-drive/
 
 A code signing certificate (`tools/release.ps1` signs when one is configured), macOS.
 
-## 8. Lessons from Telegram-Drive 4.7.1
+## 9. Lessons from Telegram-Drive 4.7.1
 
 Reviewed at commit `a4f21e3`. Its source is GPL-3.0: ideas only, no code was copied.
 
@@ -155,7 +176,7 @@ Reviewed at commit `a4f21e3`. Its source is GPL-3.0: ideas only, no code was cop
 | Write to a temporary file, then publish atomically | Adopted |
 | Large files split with a manifest and per-part hashes | Adopted, with our own format |
 
-## 9. Telegram's requirements
+## 10. Telegram's requirements
 
 - The app name must not contain "Telegram" (except in the form "Unofficial Telegram…") and must not use its logo.
 - It must be clear that the app uses the Telegram API, both in the app's About section and on the download page.

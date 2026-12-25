@@ -217,7 +217,9 @@ pub fn start_demo(rt: &Handle, post: Post) {
     let h = rt.clone();
     rt.spawn(async move {
         let dir = root().join("demo");
-        let r = LocalRemote::open(dir.join("channel"), 4000).map_err(anyhow::Error::from).and_then(|r| {
+        // Two demos that use the same folder can open each other's links.
+        let hub = std::env::var_os("NEXDRIVE_DEMO_SHARES").map_or_else(|| dir.join("shares"), PathBuf::from);
+        let r = LocalRemote::with_hub(dir.join("channel"), hub, 4000).map_err(anyhow::Error::from).and_then(|r| {
             let ms = std::env::var("NEXDRIVE_DEMO_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
             r.delay_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
             Engine::start(&h, &dir.join("account"), Arc::new(r), hooks(post.clone()))
@@ -236,6 +238,13 @@ const PROTECT: Protect = Protect { seal: media::protect, open: media::unprotect 
 
 fn engine(h: &Handle, post: &Post, id: i64, v: Vault) -> Result<Arc<Engine>> {
     Ok(Arc::new(Engine::start(h, &dir_of(id), Arc::new(v) as Arc<dyn Remote>, hooks(post.of(id)))?))
+}
+
+/// A share that somebody else made, next to the account that opened it.
+pub fn guest(main: &Engine, post: &Post, who: Who, share: &str) -> Result<Arc<Engine>> {
+    let mut h = hooks(post.of(who));
+    h.os.cache_limit = 512 << 20;
+    Ok(Arc::new(main.guest(share, h)?))
 }
 
 /// An account that is already signed in: local data shows right away and the network catches up afterwards.

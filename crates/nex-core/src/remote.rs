@@ -1,5 +1,9 @@
 use async_trait::async_trait;
 use std::fmt;
+use std::sync::Arc;
+
+/// In the description of every share channel.
+pub const SHARE_MARK: &str = "nexdrive-share-v1";
 
 #[derive(Debug, Clone)]
 pub enum RemoteErr {
@@ -48,6 +52,19 @@ pub struct Uploaded {
     pub big: bool,
     pub name: String,
     pub mime: String,
+    pub look: Look,
+}
+
+/// How Telegram apps show an upload.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Look {
+    /// A plain file, kept byte for byte.
+    #[default]
+    File,
+    /// A picture in the chat. Telegram may compress it again.
+    Photo,
+    /// A video that plays in the chat; the file stays as it is.
+    Video { w: i32, h: i32, secs: f64 },
 }
 
 /// A finished upload that Telegram has turned into a document, not posted to the channel yet.
@@ -56,7 +73,18 @@ pub struct Staged {
     pub id: i64,
     pub access_hash: i64,
     pub reference: Vec<u8>,
+    pub photo: bool,
 }
+
+/// What came of following an invite link.
+#[derive(Clone, Debug)]
+pub enum Joined {
+    In { chan: Chan, title: String },
+    /// The owner has to approve first.
+    Waiting,
+}
+/// ID and access hash of a channel.
+pub type Chan = (i64, i64);
 
 /// One message of a group send. Every file stays a separate message with its own caption.
 #[derive(Clone, Debug)]
@@ -90,4 +118,21 @@ pub trait Remote: Send + Sync + 'static {
     /// Maximum number of 512 KiB parts in one file.
     fn max_parts(&self) -> u32;
     async fn logout(&self) {}
+
+    // ---- sharing: every share is a channel of its own ----
+
+    /// The media of existing messages, ready to be posted again without uploading anything.
+    async fn refer(&self, msgs: &[i32]) -> RResult<Vec<Option<Staged>>>;
+    /// Creates a private channel for a share.
+    async fn new_channel(&self, title: &str, about: &str) -> RResult<Chan>;
+    /// Another channel of the same account.
+    fn channel(&self, chan: Chan) -> Arc<dyn Remote>;
+    /// A new invite link to this channel. `until`: nobody can join after this time (0: no limit).
+    /// `ask`: the owner approves everyone who wants in.
+    async fn invite(&self, until: i64, ask: bool) -> RResult<String>;
+    /// Follows an invite link, given without its address.
+    async fn join(&self, hash: &str) -> RResult<Joined>;
+    /// Deletes this share channel for everyone. Refuses any channel that is not a share.
+    async fn destroy(&self) -> RResult<()>;
+    async fn leave(&self) -> RResult<()>;
 }

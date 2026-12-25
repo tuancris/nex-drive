@@ -4,7 +4,7 @@ use nex_core::lang::{is_english, set_english, t};
 use nex_core::local::LocalRemote;
 use nex_core::model::ext;
 use nex_core::update::{KEY, parse, verify};
-use nex_core::{Cat, Cmd, DocIn, Engine, Event, Hooks, Id, Item, Op, Os, Purpose, Remote, SortBy, TState, View, new_id, now};
+use nex_core::{Cat, Cmd, DocIn, Engine, Event, Hooks, Id, Item, Op, Os, Purpose, Remote, ShareInfo, ShareKind, ShareOpts, SortBy, TState, View, new_id, now};
 use nex_telegram::{LoginIn, LoginOut, Protect, Tg, Vault, run_login};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Account number of the demo library.
 const DEMO: i64 = 0;
+/// Shares somebody else made are numbered downwards from here, far below any account.
+const GUESTS: i64 = -1 << 40;
 
 /// What the operating system has to provide.
 #[derive(Clone, Copy)]
@@ -114,6 +116,15 @@ enum In {
     Sync,
     Rebuild,
     Key { pass: String },
+
+    Share { ids: Vec<Id>, name: String, album: bool, full: bool, pass: String, days: u32, ask: bool },
+    ShareStop { id: Id },
+    ShareRetry { id: Id },
+    ShareOpen { link: String, pass: Option<String> },
+    /// Back to the account's own library.
+    ShareExit,
+    /// Copies files of the entered share into the account's library; all of them if `ids` is empty.
+    ShareSave { ids: Vec<Id> },
 }
 
 struct Slot {
@@ -121,16 +132,38 @@ struct Slot {
     engine: Arc<Engine>,
     vault: Option<Arc<Vault>>,
 }
+/// A share that has been entered. Its downloads go on after leaving it.
+struct Guest {
+    acc: i64,
+    share: Id,
+    name: String,
+    engine: Arc<Engine>,
+}
 #[derive(Default)]
 struct State {
     cfg: Config,
     slots: HashMap<i64, Slot>,
+    guests: HashMap<i64, Guest>,
+    /// The share on screen instead of the account's library.
+    guest: Option<i64>,
     login: Option<UnboundedSender<LoginIn>>,
     /// Number of the sign-in in progress; messages from older ones are dropped.
     ticket: u64,
     /// The user asked to sign out, so the local data goes too.
     leaving: HashSet<i64>,
     system_english: bool,
+}
+impl State {
+    fn home(&self) -> Option<Arc<Engine>> {
+        self.slots.get(&self.cfg.current).map(|s| s.engine.clone())
+    }
+    /// The engine on screen.
+    fn here(&self) -> Option<Arc<Engine>> {
+        match self.guest {
+            Some(g) => self.guests.get(&g).map(|g| g.engine.clone()),
+            None => self.home(),
+        }
+    }
 }
 struct Inner {
     root: PathBuf,
@@ -213,7 +246,8 @@ impl App {
                 acc.push(json!({ "id": DEMO, "name": d.acc.name, "phone": "" }));
             }
             json!({
-                "e": "state", "phase": phase, "accounts": acc, "current": c.current, "english": is_english(), "theme": c.theme,
+                "e": "state", "phase": phase, "accounts": acc, "account": c.current, "current": s.guest.unwrap_or(c.current),
+                "guest": s.guest.and_then(|g| s.guests.get(&g)).map(|g| &g.name), "guests": s.guests.keys().collect::<Vec<_>>(), "english": is_english(), "theme": c.theme,
                 "list": c.list, "mobile": c.mobile, "updates": c.updates.unwrap_or(true), "version": env!("CARGO_PKG_VERSION"),
             })
         };
@@ -269,6 +303,7 @@ impl App {
             let mut s = self.0.s.lock();
             if show {
                 s.login = None;
+                s.guest = None;
                 s.cfg.current = acc.id;
                 s.cfg.demo = acc.id == DEMO && s.cfg.accounts.is_empty();
                 if acc.id == DEMO {
@@ -389,6 +424,7 @@ impl App {
             {
                 let mut s = self.0.s.lock();
                 s.login = None;
+                s.guest = None;
                 s.cfg.current = acc.id;
             }
             self.state();
@@ -412,10 +448,72 @@ impl App {
         self.engine_now(Cmd::Refresh);
     }
     fn engine_now(&self, c: Cmd) {
-        let e = {
+        let e = self.0.s.lock().here();
+        if let Some(e) = e {
+            e.send(c);
+        }
+    }
+
+    /// Shows a share that the account on screen has just opened.
+    fn enter(&self, acc: i64, share: Id) -> Result<()> {
+        let (known, main) = {
             let s = self.0.s.lock();
-            s.slots.get(&s.cfg.current).map(|x| x.engine.clone())
+            if s.cfg.current != acc {
+                return Ok(());
+            }
+            (s.guests.iter().find(|(_, g)| g.acc == acc && g.share == share).map(|(w, _)| *w), s.home())
         };
+        let Some(main) = main else { return Ok(()) };
+        let name = main.inner.store.share(&share)?.map_or(String::new(), |s| s.name);
+        let fresh = match known {
+            Some(_) => None,
+            None => {
+                let who = self.0.s.lock().guests.keys().min().copied().unwrap_or(GUESTS) - 1;
+                let mut h = self.hooks(who);
+                // Files waiting to be uploaded belong to the accounts.
+                (h.os.inbox, h.os.cache_limit) = (None, 256 << 20);
+                Some((who, Arc::new(main.guest(&share, h)?)))
+            }
+        };
+        {
+            let mut s = self.0.s.lock();
+            if s.cfg.current != acc {
+                return Ok(());
+            }
+            let who = match fresh {
+                Some((who, engine)) => {
+                    s.guests.insert(who, Guest { acc, share, name, engine });
+                    who
+                }
+                None => {
+                    let who = known.unwrap_or_default();
+                    let Some(g) = s.guests.get_mut(&who) else { return Ok(()) };
+                    g.name = name;
+                    who
+                }
+            };
+            s.guest = Some(who);
+        }
+        self.state();
+        self.refresh();
+        self.engine_now(Cmd::Sync);
+        Ok(())
+    }
+
+    /// Ends the engines of shares; the one on screen gives way to the account's library.
+    fn leave(&self, which: impl Fn(&Guest) -> bool) {
+        let gone: Vec<Guest> = {
+            let mut s = self.0.s.lock();
+            let ids: Vec<i64> = s.guests.iter().filter(|(_, g)| which(g)).map(|(w, _)| *w).collect();
+            s.guest = s.guest.filter(|g| !ids.contains(g));
+            ids.iter().filter_map(|w| s.guests.remove(w)).collect()
+        };
+        drop(gone);
+    }
+
+    /// For the account itself, even while a share is on screen.
+    fn home(&self, c: Cmd) {
+        let e = self.0.s.lock().home();
         if let Some(e) = e {
             e.send(c);
         }
@@ -446,6 +544,7 @@ impl App {
             }
             slot
         };
+        self.leave(|g| g.acc == id);
         drop(slot);
         self.wipe();
         if self.0.s.lock().slots.is_empty() {
@@ -496,6 +595,20 @@ impl App {
             Event::NeedKey(wrong) => json!({ "e": "need_key", "wrong": wrong }),
             Event::KeyReady => json!({ "e": "key_ready" }),
             Event::Toast { ok, text } => json!({ "e": "toast", "ok": ok, "text": text }),
+            Event::Shares(v) => json!({ "e": "shares", "items": v.iter().map(share).collect::<Vec<_>>() }),
+            Event::Shared(s) => json!({ "e": "shared", "id": s.id }),
+            Event::SharePass { link, wrong } => json!({ "e": "share_pass", "link": link, "wrong": wrong }),
+            Event::ShareOpened(id) => {
+                // Opening its database takes a moment and must not hold up this engine.
+                let me = self.clone();
+                self.0.rt.spawn_blocking(move || {
+                    if let Err(e) = me.enter(who, id) {
+                        me.toast(false, &e.to_string());
+                    }
+                    me.emit(json!({ "e": "share_opened" }));
+                });
+                return;
+            }
         };
         let mut v = v;
         v["who"] = who.into();
@@ -559,6 +672,7 @@ impl App {
                         return;
                     }
                     s.cfg.current = id;
+                    s.guest = None;
                     self.save(&s.cfg);
                 }
                 self.state();
@@ -600,6 +714,9 @@ impl App {
                         v.reconnect();
                     }
                     e.send(Cmd::Sync);
+                }
+                if self.0.s.lock().guest.is_some() {
+                    self.engine_now(Cmd::Sync);
                 }
                 return;
             }
@@ -662,6 +779,33 @@ impl App {
             In::Sync => Cmd::Sync,
             In::Rebuild => Cmd::Rebuild,
             In::Key { pass } => Cmd::SetKey(pass),
+            In::Share { ids, name, album, full, pass, days, ask } => Cmd::Share { ids, name, opts: ShareOpts { album, full, pass, days, ask } },
+            In::ShareStop { id } => {
+                // Its engine has files open in the folder that is about to go.
+                self.leave(|g| g.share == id);
+                self.state();
+                return self.home(Cmd::ShareStop(id));
+            }
+            In::ShareRetry { id } => return self.home(Cmd::ShareRetry(id)),
+            In::ShareOpen { link, pass } => return self.home(Cmd::ShareOpen { link, pass }),
+            In::ShareExit => {
+                self.0.s.lock().guest = None;
+                self.state();
+                return self.refresh();
+            }
+            In::ShareSave { ids } => {
+                let (home, here, name) = {
+                    let s = self.0.s.lock();
+                    let Some(g) = s.guest.and_then(|g| s.guests.get(&g)) else { return };
+                    let Some(h) = s.home() else { return };
+                    (h, g.engine.clone(), g.name.clone())
+                };
+                let ids = if ids.is_empty() { here.inner.store.children("").unwrap_or_default().into_iter().map(|i| i.id).collect() } else { ids };
+                if !ids.is_empty() {
+                    home.save_from(&here, ids, name);
+                }
+                return;
+            }
         };
         self.engine_now(cmd);
     }
@@ -678,6 +822,12 @@ fn item(i: &Item) -> Value {
         _ => 0,
     };
     json!([i.id, i.parent, i.cat as u8, i.name, i.size, i.mtime, i.created, i.starred, i.trashed, i.enc, kind])
+}
+
+fn share(i: &ShareInfo) -> Value {
+    let s = &i.share;
+    let kind = match s.kind { ShareKind::Album => 0, ShareKind::Link => 1, ShareKind::Guest => 2 };
+    json!([s.id, kind, s.name, s.link, s.locked, s.until, s.files, s.bytes, s.skipped, s.ready, i.done, i.total, i.done_bytes, i.bytes, i.error])
 }
 
 /// The code as rows of `0` and `1`.

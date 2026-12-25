@@ -11,6 +11,7 @@ mod gfx;
 mod icons;
 mod media;
 mod screens;
+mod sharing;
 mod theme;
 mod ui;
 mod update;

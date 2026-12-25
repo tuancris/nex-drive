@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use tokio::task::JoinSet;
 
 const PARALLEL_FILES: usize = 3;
-const PARALLEL_PARTS: usize = 8;
+pub(crate) const PARALLEL_PARTS: usize = 8;
 /// Files uploaded ahead while posting to the channel has to wait.
 const MAX_WAITING: usize = 60;
 
@@ -31,7 +31,7 @@ pub(crate) fn part_path(p: &Path) -> PathBuf {
     s.into()
 }
 
-fn read_at(f: &File, off: u64, len: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_at(f: &File, off: u64, len: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0; len];
     let mut n = 0;
     while n < len {
@@ -237,6 +237,7 @@ impl Inner {
                     big,
                     name: if vols > 1 { format!("{base}.{:03}", v + 1) } else { base },
                     mime: if row.enc || vols > 1 { "application/octet-stream" } else { mime(&row.name) }.into(),
+                    look: Look::File,
                 };
                 let cap = self.caption(&meta)?;
                 let th = if row.enc || v > 0 { None } else { thumb.clone() };

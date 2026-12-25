@@ -66,9 +66,20 @@ pub fn svg(c: char) -> Option<&'static str> {
         '\u{F818}' => include_str!("../../assets/icons/f_app.svg"),
         '\u{F819}' => include_str!("../../assets/icons/f_other.svg"),
         '\u{F81A}' => include_str!("../../assets/icons/a_image_f.svg"),
+        '\u{F81B}' => include_str!("../../assets/icons/c_people.svg"),
+        '\u{F81C}' => include_str!("../../assets/icons/c_send.svg"),
+        '\u{F81D}' => include_str!("../../assets/icons/c_lock.svg"),
+        '\u{F81E}' => include_str!("../../assets/icons/a_share_android_f.svg"),
+        '\u{F81F}' => include_str!("../../assets/icons/link.svg"),
         _ => return None,
     })
 }
+pub const PEOPLE: char = '\u{F81B}';
+/// A share for Telegram apps, and one for NexDrive.
+pub const SEND: char = '\u{F81C}';
+pub const LOCK: char = '\u{F81D}';
+pub const SHARE: char = '\u{F81E}';
+pub const LINK: char = '\u{F81F}';
 pub const PICTURE: char = '\u{F81A}';
 pub const FOLDER: char = '\u{F807}';
 pub const IMAGE: char = '\u{F800}';

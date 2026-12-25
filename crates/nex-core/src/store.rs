@@ -39,6 +39,11 @@ CREATE TABLE IF NOT EXISTS previews(node TEXT PRIMARY KEY, msg INTEGER NOT NULL,
 CREATE INDEX IF NOT EXISTS previews_msg ON previews(msg);
 CREATE TABLE IF NOT EXISTS sources(node TEXT PRIMARY KEY, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS prev_todo(node TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS fkeys(node TEXT PRIMARY KEY, key TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, ts INTEGER NOT NULL, data TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS share_items(share TEXT NOT NULL, seq INTEGER NOT NULL, node TEXT NOT NULL, size INTEGER NOT NULL,
+  state INTEGER NOT NULL, PRIMARY KEY(share, seq)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS share_errors(share TEXT PRIMARY KEY, error TEXT NOT NULL) WITHOUT ROWID;
 PRAGMA user_version = 1;
 ";
 
@@ -79,6 +84,11 @@ pub struct Snapshot {
     /// Missing in snapshots written before 0.4.3.
     #[serde(default)]
     pub previews: Vec<(i32, bool, Prev)>,
+    /// Missing before 0.6.
+    #[serde(default)]
+    pub keys: Vec<(Id, String)>,
+    #[serde(default)]
+    pub shares: Vec<Share>,
 }
 
 #[derive(Clone, Debug)]
@@ -212,6 +222,7 @@ fn apply(c: &Connection, op: &Op) -> rusqlite::Result<bool> {
                     }
                     c.execute("DELETE FROM prev_todo WHERE node = ?1", [&id])?;
                     c.execute("DELETE FROM sources WHERE node = ?1", [&id])?;
+                    c.execute("DELETE FROM fkeys WHERE node = ?1", [&id])?;
                     c.execute("DELETE FROM nodes WHERE id = ?1", [&id])?;
                 }
             }
@@ -245,9 +256,25 @@ fn apply(c: &Connection, op: &Op) -> rusqlite::Result<bool> {
                 put_preview(c, *msg, *enc, p)?;
             }
         }
+        Op::FileKeys { keys } => {
+            for (id, k) in keys {
+                c.execute("INSERT OR IGNORE INTO fkeys VALUES(?1,?2)", [id, k])?;
+            }
+        }
+        Op::Share(s) => put_share(c, s)?,
+        Op::ShareDel { id } => {
+            for t in ["shares WHERE id", "share_items WHERE share", "share_errors WHERE share"] {
+                c.execute(&format!("DELETE FROM {t} = ?1"), [id])?;
+            }
+        }
         Op::Unknown => {}
     }
     Ok(rejected)
+}
+
+fn put_share(c: &Connection, s: &Share) -> rusqlite::Result<()> {
+    c.execute("INSERT OR REPLACE INTO shares VALUES(?1,?2,?3)", params![s.id, s.ts, serde_json::to_string(s).unwrap()])?;
+    Ok(())
 }
 
 fn put_preview(c: &Connection, msg: i32, enc: bool, p: &Prev) -> rusqlite::Result<()> {
@@ -269,6 +296,11 @@ fn apply_file(c: &Connection, m: &FileMeta, msg: i32, wire: u64) -> rusqlite::Re
     )?;
     c.execute("INSERT OR IGNORE INTO vols VALUES(?1,?2,?3,?4)", params![m.id, m.i, msg, wire as i64])?;
     Ok(())
+}
+
+fn shares(c: &Connection) -> Result<Vec<Share>> {
+    let v: Vec<String> = c.prepare_cached("SELECT data FROM shares ORDER BY ts DESC, id")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(v.iter().filter_map(|s| serde_json::from_str(s).ok()).collect())
 }
 
 /// A decrypted message, ready to be applied to the store.
@@ -420,6 +452,7 @@ impl Store {
         let tx = c.transaction()?;
         tx.execute_batch(
             "DELETE FROM nodes; DELETE FROM vols; DELETE FROM albums; DELETE FROM album_items; DELETE FROM previews;
+             DELETE FROM fkeys; DELETE FROM shares;
              DELETE FROM meta WHERE k IN ('cursor','key','since_snap');",
         )?;
         tx.commit()?;
@@ -468,7 +501,12 @@ impl Store {
             .prepare("SELECT msg,enc,node,toff,tlen,poff,plen FROM previews")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, Prev(r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))))?
             .collect::<Result<_, _>>()?;
-        Ok(Snapshot { nodes, albums, items, previews })
+        let keys = c
+            .prepare("SELECT node,key FROM fkeys")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let shares = shares(&c)?;
+        Ok(Snapshot { nodes, albums, items, previews, keys, shares })
     }
 
     pub fn import(&self, s: &Snapshot) -> Result<()> {
@@ -493,6 +531,12 @@ impl Store {
         }
         for (msg, enc, p) in &s.previews {
             put_preview(&tx, *msg, *enc, p)?;
+        }
+        for (id, k) in &s.keys {
+            tx.prepare_cached("INSERT OR IGNORE INTO fkeys VALUES(?1,?2)")?.execute([id, k])?;
+        }
+        for x in &s.shares {
+            put_share(&tx, x)?;
         }
         tx.commit()?;
         Ok(())
@@ -928,6 +972,85 @@ impl Store {
     pub fn backup_mark(&self, id: i64, path: &str, size: u64, mtime: i64) -> Result<()> {
         self.0.lock().execute("INSERT OR REPLACE INTO backup_files VALUES(?1,?2,?3,?4)", params![id, path, size as i64, mtime])?;
         Ok(())
+    }
+}
+
+/// Shares, and what this device still has to post for them.
+impl Store {
+    pub fn file_key(&self, id: &str) -> Result<Option<String>> {
+        let c = self.0.lock();
+        let r = c.prepare_cached("SELECT key FROM fkeys WHERE node = ?1")?.query_row([id], |r| r.get(0)).optional()?;
+        Ok(r)
+    }
+    pub fn shares(&self) -> Result<Vec<Share>> {
+        shares(&self.0.lock())
+    }
+    pub fn share(&self, id: &str) -> Result<Option<Share>> {
+        Ok(self.shares()?.into_iter().find(|s| s.id == id))
+    }
+    /// Remembers what goes into a share. Folders are done from the start.
+    pub fn share_begin(&self, id: &str, items: &[Item]) -> Result<()> {
+        let mut c = self.0.lock();
+        let tx = c.transaction()?;
+        for (i, it) in items.iter().enumerate() {
+            tx.prepare_cached("INSERT OR REPLACE INTO share_items VALUES(?1,?2,?3,?4,?5)")?.execute(params![
+                id,
+                i as i64,
+                it.id,
+                it.size as i64,
+                if it.is_folder() { 3 } else { 0 }
+            ])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    /// (number, file, state): 0 to do, 1 posted, 2 left out, 3 folder.
+    pub fn share_items(&self, id: &str) -> Result<Vec<(u32, Id, u8)>> {
+        let c = self.0.lock();
+        let v = c
+            .prepare_cached("SELECT seq,node,state FROM share_items WHERE share = ?1 ORDER BY seq")?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(v)
+    }
+    pub fn share_mark(&self, id: &str, seqs: &[u32], state: u8) -> Result<()> {
+        let mut c = self.0.lock();
+        let tx = c.transaction()?;
+        for s in seqs {
+            tx.prepare_cached("UPDATE share_items SET state = ?3 WHERE share = ?1 AND seq = ?2")?.execute(params![id, s, state])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    /// (files finished, files, bytes finished, bytes, files left out)
+    pub fn share_progress(&self, id: &str) -> Result<(u32, u32, u64, u64, u32)> {
+        Ok(self.0.lock().query_row(
+            "SELECT COALESCE(SUM(state > 0),0), COUNT(*), COALESCE(SUM(size * (state > 0)),0), COALESCE(SUM(size),0),
+             COALESCE(SUM(state = 2),0) FROM share_items WHERE share = ?1 AND state < 3",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64, r.get::<_, i64>(3)? as u64, r.get(4)?)),
+        )?)
+    }
+    /// The work list is not needed once everything is posted.
+    pub fn share_finish(&self, id: &str) -> Result<()> {
+        let c = self.0.lock();
+        c.execute("DELETE FROM share_items WHERE share = ?1", [id])?;
+        c.execute("DELETE FROM share_errors WHERE share = ?1", [id])?;
+        Ok(())
+    }
+    /// An empty text clears it.
+    pub fn share_failed(&self, id: &str, error: &str) -> Result<()> {
+        let c = self.0.lock();
+        if error.is_empty() {
+            c.execute("DELETE FROM share_errors WHERE share = ?1", [id])?;
+        } else {
+            c.execute("INSERT OR REPLACE INTO share_errors VALUES(?1,?2)", [id, error])?;
+        }
+        Ok(())
+    }
+    pub fn share_error(&self, id: &str) -> Result<String> {
+        let c = self.0.lock();
+        Ok(c.query_row("SELECT error FROM share_errors WHERE share = ?1", [id], |r| r.get(0)).optional()?.unwrap_or_default())
     }
 }
 

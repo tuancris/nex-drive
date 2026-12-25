@@ -140,17 +140,17 @@ fun Viewer(all: List<Item>, first: Int) {
                     Txt(i.name, color = Color.White, size = 15.sp, weight = FontWeight.SemiBold, lines = 1)
                     Txt("${human(i.size)} · ${stamp(i.created)}", color = Color.White.copy(alpha = 0.65f), size = 12.sp, lines = 1)
                 }
-                IconBtn(if (i.starred) R.drawable.i_star else R.drawable.i_star_regular, if (i.starred) t("Bỏ gắn sao", "Unstar") else t("Gắn sao", "Star"), tint = if (i.starred) Color(0xFFF6B73C) else Color.White, size = 22.dp) { Nex.send("star", "ids" to listOf(i.id), "on" to !i.starred) }
+                if (Nex.guest == null) IconBtn(if (i.starred) R.drawable.i_star else R.drawable.i_star_regular, if (i.starred) t("Bỏ gắn sao", "Unstar") else t("Gắn sao", "Star"), tint = if (i.starred) Color(0xFFF6B73C) else Color.White, size = 22.dp) { Nex.send("star", "ids" to listOf(i.id), "on" to !i.starred) }
                 IconBtn(R.drawable.i_more_vertical_f, t("Tuỳ chọn", "Options"), tint = Color.White, size = 20.dp) { Ui.item = i; Ui.sheet = "item" }
             }
         }
         AnimatedVisibility(bars && i.kind == 1, Modifier.align(Alignment.BottomCenter), enter = fadeIn(), exit = fadeOut()) {
             val save = saver()
             Row(Modifier.fillMaxWidth().background(Ink.copy(alpha = 0.55f)).navigationBarsPadding().padding(6.dp), Arrangement.SpaceEvenly) {
-                IconBtn(R.drawable.i_share_android, t("Chia sẻ", "Share"), tint = Color.White) { Ui.dialog = Dialog.Send(i, true) }
+                IconBtn(R.drawable.i_share_android_f, t("Chia sẻ", "Share"), tint = Color.White) { Ui.item = i; Ui.sheet = "share" }
                 IconBtn(R.drawable.i_arrow_download, t("Tải xuống", "Download"), tint = Color.White) { save(listOf(i.id)) }
                 IconBtn(R.drawable.i_info, t("Chi tiết", "Details"), tint = Color.White) { Ui.dialog = Dialog.Info(i) }
-                IconBtn(R.drawable.i_delete, t("Chuyển vào thùng rác", "Move to trash"), tint = Color.White) { close(); Nex.trash(listOf(i.id)) }
+                if (Nex.guest == null) IconBtn(R.drawable.i_delete, t("Chuyển vào thùng rác", "Move to trash"), tint = Color.White) { close(); Nex.trash(listOf(i.id)) }
             }
         }
     }

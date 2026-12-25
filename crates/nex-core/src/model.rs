@@ -58,9 +58,64 @@ pub enum Op {
     /// Message `msg` holds small copies of these files, sealed with the vault key if `enc`. See [`crate::previews`].
     #[serde(rename = "pv")]
     Previews { msg: i32, enc: bool, items: Vec<Prev> },
+    /// Files whose key does not come from the vault key, because they were saved from somebody's share.
+    #[serde(rename = "fk")]
+    FileKeys { keys: Vec<(Id, String)> },
+    /// Creates or replaces a share.
+    #[serde(rename = "sh")]
+    Share(Box<Share>),
+    #[serde(rename = "sd")]
+    ShareDel { id: Id },
     /// An operation from a newer version: skipped instead of breaking the whole journal.
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareKind {
+    /// A channel anybody can look at in a Telegram app.
+    #[serde(rename = "a")]
+    Album,
+    /// Encrypted files that open in NexDrive.
+    #[serde(rename = "l")]
+    Link,
+    /// Somebody else's link, opened by this account.
+    #[serde(rename = "g")]
+    Guest,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Share {
+    pub id: Id,
+    pub kind: ShareKind,
+    pub name: String,
+    /// ID and access hash of its channel.
+    pub chan: (i64, i64),
+    pub link: String,
+    /// Opens the list of files; empty for an album.
+    #[serde(default)]
+    pub key: String,
+    pub ts: i64,
+    #[serde(default)]
+    pub locked: bool,
+    /// Nobody can join after this time. 0: no limit.
+    #[serde(default)]
+    pub until: i64,
+    #[serde(default)]
+    pub ask: bool,
+    #[serde(default)]
+    pub files: u32,
+    #[serde(default)]
+    pub bytes: u64,
+    /// Files that could not be shared.
+    #[serde(default)]
+    pub skipped: u32,
+    /// Everything is in the channel.
+    #[serde(default)]
+    pub ready: bool,
+    /// Album: original pictures instead of screen-sized copies.
+    #[serde(default)]
+    pub full: bool,
 }
 
 /// Where the small copies of one file are inside a pack: (file, offset and length of the thumbnail, offset and

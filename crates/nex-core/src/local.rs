@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -17,13 +18,26 @@ struct Msg {
 #[derive(Default)]
 struct Inner {
     msgs: BTreeMap<i32, Msg>,
-    parts: HashMap<i64, BTreeMap<i32, Vec<u8>>>,
     staged: HashMap<i64, (Uploaded, Option<Vec<u8>>)>,
     seen: HashSet<i64>,
     next: i32,
 }
+/// The share channels that several simulated accounts can see.
+struct Hub {
+    dir: PathBuf,
+    /// Unfinished uploads belong to the account, not to a channel.
+    parts: Mutex<HashMap<i64, BTreeMap<i32, Vec<u8>>>>,
+    open: Mutex<HashMap<i64, Arc<LocalRemote>>>,
+}
 pub struct LocalRemote {
     dir: PathBuf,
+    hub: Arc<Hub>,
+    /// Number of the share channel, 0 for a vault.
+    chan: i64,
+    /// Share channels whose owner approves everyone (tests).
+    pub closed: AtomicBool,
+    /// How every upload was posted.
+    pub looks: Mutex<Vec<Look>>,
     s: Mutex<Inner>,
     max_parts: u32,
     /// Delay per part, so progress is visible in the demo.
@@ -45,6 +59,25 @@ pub struct LocalRemote {
 impl LocalRemote {
     pub fn open(dir: impl Into<PathBuf>, max_parts: u32) -> std::io::Result<Self> {
         let dir = dir.into();
+        let hub = dir.join("shares");
+        Self::with_hub(dir, hub, max_parts)
+    }
+    /// An account that shares through the folder `hub`.
+    pub fn with_hub(dir: impl Into<PathBuf>, hub: impl Into<PathBuf>, max_parts: u32) -> std::io::Result<Self> {
+        Self::make(dir.into(), Arc::new(Hub { dir: hub.into(), parts: Default::default(), open: Default::default() }), 0, max_parts)
+    }
+    /// Another account that can open the shares of this one.
+    pub fn friend(&self, dir: impl Into<PathBuf>) -> std::io::Result<Self> {
+        Self::make(dir.into(), self.hub.clone(), 0, self.max_parts)
+    }
+    pub fn share(&self, chan: Chan) -> Arc<LocalRemote> {
+        let mut m = self.hub.open.lock();
+        let new = || Arc::new(Self::make(self.hub.dir.join(chan.0.to_string()), self.hub.clone(), chan.0, self.max_parts).expect("share folder"));
+        let c = m.entry(chan.0).or_insert_with(new).clone();
+        c.delay_ms.store(self.delay_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+        c
+    }
+    fn make(dir: PathBuf, hub: Arc<Hub>, chan: i64, max_parts: u32) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let msgs: BTreeMap<i32, Msg> = std::fs::read(dir.join("messages.json"))
             .ok()
@@ -53,6 +86,10 @@ impl LocalRemote {
         let next = msgs.keys().last().map_or(1, |k| k + 1);
         Ok(Self {
             dir,
+            hub,
+            chan,
+            closed: false.into(),
+            looks: Default::default(),
             s: Mutex::new(Inner { msgs, next, ..Default::default() }),
             max_parts,
             delay_ms: 0.into(),
@@ -85,13 +122,13 @@ impl LocalRemote {
     }
     fn post(&self, s: &mut Inner, up: &Uploaded, caption: &str, thumb: Option<Vec<u8>>, rid: i64) -> RResult<i32> {
         assert!(caption.encode_utf16().count() <= 1024, "caption too long");
-        if s.parts.get(&up.file_id).map_or(0, |p| p.len()) != up.parts as usize {
+        if self.hub.parts.lock().get(&up.file_id).map_or(0, |p| p.len()) != up.parts as usize {
             return Err(RemoteErr::PartsExpired);
         }
         if !s.seen.insert(rid) {
             return Err(RemoteErr::Duplicate);
         }
-        let data: Vec<u8> = s.parts.remove(&up.file_id).unwrap().into_values().flatten().collect();
+        let data: Vec<u8> = self.hub.parts.lock().remove(&up.file_id).unwrap().into_values().flatten().collect();
         let id = s.next;
         std::fs::write(self.blob(id), &data).map_err(io)?;
         if let Some(t) = thumb {
@@ -144,7 +181,7 @@ impl Remote for LocalRemote {
     async fn save_part(&self, file_id: i64, part: i32, _total: i32, _big: bool, bytes: Vec<u8>) -> RResult<()> {
         self.lag().await?;
         self.parts_sent.fetch_add(1, Ordering::Relaxed);
-        self.s.lock().parts.entry(file_id).or_default().insert(part, bytes);
+        self.hub.parts.lock().entry(file_id).or_default().insert(part, bytes);
         Ok(())
     }
     async fn send_file(&self, up: &Uploaded, caption: &str, thumb: Option<Vec<u8>>, rid: i64) -> RResult<i32> {
@@ -156,11 +193,12 @@ impl Remote for LocalRemote {
     async fn stage(&self, up: &Uploaded, thumb: Option<Vec<u8>>) -> RResult<Staged> {
         self.lag().await?;
         let mut s = self.s.lock();
-        if s.parts.get(&up.file_id).map_or(0, |p| p.len()) != up.parts as usize {
+        if self.hub.parts.lock().get(&up.file_id).map_or(0, |p| p.len()) != up.parts as usize {
             return Err(RemoteErr::PartsExpired);
         }
         s.staged.insert(up.file_id, (up.clone(), thumb));
-        Ok(Staged { id: up.file_id, access_hash: 0, reference: vec![] })
+        self.looks.lock().push(up.look);
+        Ok(Staged { id: up.file_id, access_hash: 0, reference: vec![], photo: up.look == Look::Photo })
     }
     async fn send_group(&self, items: &[Outgoing]) -> RResult<Vec<Option<i32>>> {
         self.lag().await?;
@@ -178,6 +216,14 @@ impl Remote for LocalRemote {
         items
             .iter()
             .map(|x| {
+                // Posted again from another channel, like a document that Telegram already has.
+                if !x.media.reference.is_empty() {
+                    let from = String::from_utf8_lossy(&x.media.reference).into_owned();
+                    let (path, name) = from.split_once('|').ok_or(RemoteErr::NotFound)?;
+                    s.seen.insert(x.random_id);
+                    let size = std::fs::copy(path, self.blob(s.next)).map_err(io)?;
+                    return Ok(Some(self.push(&mut s, Msg { date: now(), text: x.caption.clone(), file: Some((name.into(), size)) })));
+                }
                 let (up, thumb) = s.staged.remove(&x.media.id).ok_or(RemoteErr::PartsExpired)?;
                 self.post(&mut s, &up, &x.caption, thumb, x.random_id).map(Some)
             })
@@ -220,5 +266,50 @@ impl Remote for LocalRemote {
     }
     fn max_parts(&self) -> u32 {
         self.max_parts
+    }
+    async fn refer(&self, msgs: &[i32]) -> RResult<Vec<Option<Staged>>> {
+        self.lag().await?;
+        let s = self.s.lock();
+        let one = |id: &i32| {
+            let (name, _) = s.msgs.get(id)?.file.clone()?;
+            let reference = format!("{}|{name}", self.blob(*id).display()).into_bytes();
+            Some(Staged { id: *id as i64, access_hash: 0, reference, photo: false })
+        };
+        Ok(msgs.iter().map(one).collect())
+    }
+    async fn new_channel(&self, title: &str, about: &str) -> RResult<Chan> {
+        self.lag().await?;
+        assert!(about.contains(SHARE_MARK));
+        let id = crate::model::random_i64().unsigned_abs() as i64 >> 12;
+        self.share((id, 1));
+        std::fs::write(self.hub.dir.join(id.to_string()).join("title"), title).map_err(io)?;
+        Ok((id, 1))
+    }
+    fn channel(&self, chan: Chan) -> Arc<dyn Remote> {
+        self.share(chan)
+    }
+    async fn invite(&self, _until: i64, ask: bool) -> RResult<String> {
+        self.closed.store(ask, Ordering::Relaxed);
+        Ok(format!("https://t.me/+local{:020}", self.chan))
+    }
+    async fn join(&self, hash: &str) -> RResult<Joined> {
+        self.lag().await?;
+        let gone = || RemoteErr::Other("INVITE_HASH_EXPIRED".into());
+        let id: i64 = hash.strip_prefix("local").and_then(|h| h.parse().ok()).ok_or_else(gone)?;
+        let title = std::fs::read_to_string(self.hub.dir.join(id.to_string()).join("title")).map_err(|_| gone())?;
+        if self.share((id, 1)).closed.load(Ordering::Relaxed) {
+            return Ok(Joined::Waiting);
+        }
+        Ok(Joined::In { chan: (id, 1), title })
+    }
+    async fn destroy(&self) -> RResult<()> {
+        self.lag().await?;
+        assert_ne!(self.chan, 0, "a vault must never be deleted");
+        let mut s = self.s.lock();
+        *s = Inner { next: s.next, ..Default::default() };
+        std::fs::remove_dir_all(&self.dir).map_err(io)
+    }
+    async fn leave(&self) -> RResult<()> {
+        self.lag().await
     }
 }
