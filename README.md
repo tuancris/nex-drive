@@ -24,9 +24,9 @@
 
 | | |
 |---|---|
-| **9.6 MB** | the whole Windows app, in a single file |
-| **3.3 MB** | the Windows installer |
-| **11.1 MB** | the Android app |
+| **10.7 MB** | the whole Windows app, in a single file |
+| **3.5 MB** | the Windows installer |
+| **11.7 MB** | the Android app |
 | **0** | servers between you and Telegram |
 
 ## Get started in a minute

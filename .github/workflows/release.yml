@@ -1,0 +1,24 @@
+# Pushing a v* tag publishes the Windows and Android files on the Releases page.
+# They are built on the release machine, because the API key is not in the repository. tools/publish.ps1 pushes them to
+# refs/release/<tag>, which is neither a branch nor a tag. It is deleted once the release is out.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          git init -q files && cd files
+          git config http.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "refs/release/$TAG"
+          git checkout -q FETCH_HEAD
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$TAG" NexDrive-Setup.exe NexDrive.exe NexDrive.apk update.json update-android.json SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "NexDrive $TAG" --notes-file notes.md
+          git push -q "https://github.com/$GITHUB_REPOSITORY.git" --delete "refs/release/$TAG"

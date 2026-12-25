@@ -1,5 +1,5 @@
-# After both builds, push main and its version tag, then run with -NotesFile <path>.
-# Publishing requires an authenticated GitHub CLI. -CheckOnly works offline.
+# After both builds: push main, create the version tag locally, then run with -NotesFile <path>.
+# Only needs git; GitHub Actions creates the release. -CheckOnly works offline.
 param([string]$NotesFile, [switch]$CheckOnly)
 $ErrorActionPreference = 'Stop'
 Push-Location "$PSScriptRoot/.."
@@ -29,8 +29,27 @@ try {
         $head = git rev-parse HEAD
         $commit = git rev-parse --verify "$tag^{commit}"
         if ($LASTEXITCODE -or $commit -ne $head) { throw "Expected HEAD at $tag" }
-        $paths = @($files + 'SHA256SUMS.txt' | ForEach-Object { "dist/$_" })
-        gh release create $tag @paths --repo tuancris/nex-drive --verify-tag --title "NexDrive $tag" --notes-file $NotesFile
+        # The files travel in a commit of their own that no branch or tag points to. The workflow publishes and removes them.
+        $env:GIT_INDEX_FILE = Join-Path ([IO.Path]::GetTempPath()) 'nexdrive-release.index'
+        try {
+            Remove-Item $env:GIT_INDEX_FILE -ErrorAction Ignore
+            foreach ($f in $files + 'SHA256SUMS.txt') {
+                $blob = git hash-object -w --no-filters "dist/$f"
+                git update-index --add --cacheinfo "100644,$blob,$f"
+            }
+            $blob = git hash-object -w --no-filters $NotesFile
+            git update-index --add --cacheinfo "100644,$blob,notes.md"
+            $tree = git write-tree
+        } finally {
+            Remove-Item $env:GIT_INDEX_FILE -ErrorAction Ignore
+            Remove-Item Env:GIT_INDEX_FILE
+        }
+        $made = git commit-tree $tree -m "Files of $tag"
+        if ($LASTEXITCODE -or -not $made) { throw 'Could not prepare the release files' }
+        git push -q origin "${made}:refs/release/$tag"
+        if ($LASTEXITCODE) { throw 'Could not upload the release files' }
+        # The tag starts .github/workflows/release.yml.
+        git push -q origin $tag
         if ($LASTEXITCODE) { throw 'GitHub release failed' }
     }
 } finally {
