@@ -657,7 +657,7 @@ impl Inner {
             self.commit(ops)?;
         }
         for (p, par, size) in files {
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            let name = disk_name(p.file_name().unwrap_or_default());
             n += self.store.add_transfer(true, "", &p.to_string_lossy(), &par, &name, size, false)? as u32;
         }
         if n == 0 {
@@ -706,10 +706,13 @@ impl Inner {
         if cfg!(target_os = "android") && p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b".")) {
             return;
         }
+        if p.file_name().is_some_and(litter) {
+            return;
+        }
         if m.is_file() {
             files.push((p.to_path_buf(), parent.into(), m.len()));
         } else if m.is_dir() {
-            let name = p.file_name().map_or_else(|| "Drive".into(), |n| n.to_string_lossy().into_owned());
+            let name = p.file_name().map_or_else(|| "Drive".into(), disk_name);
             let id = self.ensure_dir(parent, &name, ops, made);
             for d in std::fs::read_dir(p).into_iter().flatten().flatten() {
                 self.walk(&d.path(), &id, ops, files, made);
@@ -802,7 +805,7 @@ impl Inner {
                 let mt = std::fs::metadata(&p).map(|m| mtime(&m)).unwrap_or(0);
                 // A file written less than 10 seconds ago may still be in use by its writer.
                 if now() - mt >= 10 && self.store.backup_changed(b.id, &path, size, mt)? {
-                    let name = p.file_name().unwrap_or_default().to_string_lossy();
+                    let name = disk_name(p.file_name().unwrap_or_default());
                     n += self.store.add_transfer(true, "", &path, &par, &name, size, true)? as u32;
                 }
             }
@@ -903,7 +906,7 @@ impl Inner {
                 self.kick();
             }
             Cmd::BackupAdd(p) => {
-                let name = p.file_name().map_or_else(|| "Drive".into(), |n| n.to_string_lossy().into_owned());
+                let name = p.file_name().map_or_else(|| "Drive".into(), disk_name);
                 self.backup_add(&p, &name)?;
             }
             Cmd::BackupAs { path, name } => self.backup_add(&path, &name)?,

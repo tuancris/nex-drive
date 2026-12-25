@@ -333,6 +333,19 @@ pub struct TransferList {
     pub flood_secs: i64,
 }
 
+/// The name of a file on disk. macOS often stores "ế" as three characters and does not care about the difference;
+/// everywhere else it would be another name than the one that was typed.
+pub fn disk_name(n: &std::ffi::OsStr) -> String {
+    let s = n.to_string_lossy();
+    if cfg!(target_os = "macos") { s.nfc().collect() } else { s.into_owned() }
+}
+/// What Finder keeps next to the user's files for itself: view settings, and attributes on foreign disks.
+pub fn litter(n: &std::ffi::OsStr) -> bool {
+    let n = n.as_encoded_bytes();
+    cfg!(target_os = "macos")
+        && (n.starts_with(b"._") || [&b".DS_Store"[..], b".localized", b"Icon\r", b".Trashes", b".Spotlight-V100", b".fseventsd", b".TemporaryItems"].contains(&n))
+}
+
 /// Lowercase without diacritics, so "cafe" finds "Café".
 pub fn fold(s: &str) -> String {
     s.nfd()

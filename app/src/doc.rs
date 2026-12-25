@@ -1,16 +1,16 @@
-//! Previews inside the app: Office files and text through [`nex_docs`], pictures and PDF through Windows.
+//! Previews inside the app: Office files and text through [`nex_docs`], pictures and PDF through the system.
 use crate::gfx::Pixels;
 use crate::media;
+use crate::own;
 use nex_core::lang::t;
 use nex_core::model::{Cat, ext};
 pub use nex_docs::*;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
-use windows::Storage::Streams::{IRandomAccessStream, InMemoryRandomAccessStream};
-use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
-use windows::Win32::System::WinRT::{CreateRandomAccessStreamOnFile, CreateStreamOverRandomAccessStream};
-use windows::core::{HSTRING, Interface};
+
+#[cfg_attr(windows, path = "pdf_win.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/pdf.rs")]
+mod pages;
 
 pub enum Doc {
     Image(Pixels),
@@ -43,7 +43,7 @@ pub fn load(p: &Path, page: impl Fn(usize, u32, Option<Pixels>) + Send + 'static
     if Cat::of(&name) == Cat::Image {
         return media::decode(p, 4096)
             .map(Doc::Image)
-            .ok_or_else(|| t("Windows không đọc được định dạng này", "Windows cannot decode this format").into());
+            .ok_or_else(|| t(own("Windows không đọc được định dạng này", "macOS không đọc được định dạng này"), own("Windows cannot decode this format", "macOS cannot decode this format")).into());
     }
     nex_docs::load(p, |b| media::decode_bytes(b, 1600)).map(Into::into).map_err(|e| {
         #[cfg(debug_assertions)]
@@ -53,24 +53,22 @@ pub fn load(p: &Path, page: impl Fn(usize, u32, Option<Pixels>) + Send + 'static
     })
 }
 
-// ---- PDF, drawn by Windows ----
+// ---- PDF, drawn by the system ----
 
 fn pdf(p: &Path, page: impl Fn(usize, u32, Option<Pixels>) + Send + 'static) -> Result<Doc, String> {
-    // Windows PDF objects stay on one thread, which ends when the viewer drops `ask`.
+    // PDF objects stay on one thread, which ends when the viewer drops `ask`.
     let (ask, rx) = channel();
     let (tell, told) = channel();
     let p = p.to_path_buf();
     std::thread::spawn(move || {
-        media::com();
-        match open_pdf(&p) {
-            Ok((d, pages)) => {
-                if tell.send(Ok(pages)).is_ok() {
+        match pages::open(&p) {
+            Ok((d, sizes)) => {
+                if tell.send(Ok(sizes)).is_ok() {
                     serve(&d, rx, page)
                 }
             }
-            Err(e) => {
-                // ERROR_WRONG_PASSWORD
-                let s = if e.code().0 as u32 == 0x8007_052B {
+            Err(locked) => {
+                let s = if locked {
                     t("File PDF này có mật khẩu. Hãy mở bằng app khác.", "This PDF is password protected. Open it with another app.")
                 } else {
                     t("Không đọc được file PDF này.", "This PDF cannot be read.")
@@ -83,18 +81,7 @@ fn pdf(p: &Path, page: impl Fn(usize, u32, Option<Pixels>) + Send + 'static) -> 
     Ok(Doc::Pdf { pages, ask })
 }
 
-fn open_pdf(p: &Path) -> windows::core::Result<(PdfDocument, Vec<(f32, f32)>)> {
-    let s: IRandomAccessStream = unsafe { CreateRandomAccessStreamOnFile(&HSTRING::from(p), 0)? };
-    let d = PdfDocument::LoadFromStreamAsync(&s)?.join()?;
-    let mut v = vec![];
-    for i in 0..d.PageCount()? {
-        let z = d.GetPage(i).and_then(|p| p.Size());
-        v.push(z.map_or((816.0, 1056.0), |z| (z.Width.max(1.0), z.Height.max(1.0))));
-    }
-    Ok((d, v))
-}
-
-fn serve(d: &PdfDocument, rx: Receiver<Vec<(usize, u32)>>, page: impl Fn(usize, u32, Option<Pixels>)) {
+fn serve(d: &pages::Pdf, rx: Receiver<Vec<(usize, u32)>>, page: impl Fn(usize, u32, Option<Pixels>)) {
     while let Ok(mut want) = rx.recv() {
         let mut i = 0;
         loop {
@@ -103,20 +90,8 @@ fn serve(d: &PdfDocument, rx: Receiver<Vec<(usize, u32)>>, page: impl Fn(usize, 
                 (want, i) = (w, 0);
             }
             let Some(&(n, w)) = want.get(i) else { break };
-            page(n, w, render(d, n as u32, w).ok());
+            page(n, w, pages::render(d, n, w));
             i += 1;
         }
     }
-}
-
-fn render(d: &PdfDocument, n: u32, w: u32) -> windows::core::Result<Pixels> {
-    let p = d.GetPage(n)?;
-    let o = PdfPageRenderOptions::new()?;
-    o.SetDestinationWidth(w)?;
-    let mem = InMemoryRandomAccessStream::new()?;
-    p.RenderWithOptionsToStreamAsync(&mem, &o)?.join()?;
-    p.Close()?;
-    let s: IStream = unsafe { CreateStreamOverRandomAccessStream(&mem.cast::<IRandomAccessStream>()?)? };
-    unsafe { s.Seek(0, STREAM_SEEK_SET, None)? };
-    media::decode_stream(&s, 8192)
 }

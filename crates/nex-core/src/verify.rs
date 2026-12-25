@@ -41,8 +41,8 @@ fn list(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf, u64)>) -> std::io
     for d in std::fs::read_dir(dir)? {
         let d = d?;
         let m = std::fs::symlink_metadata(d.path())?;
-        let name = format!("{rel}{}", d.file_name().to_string_lossy());
-        if m.is_symlink() {
+        let name = format!("{rel}{}", crate::model::disk_name(&d.file_name()));
+        if m.is_symlink() || crate::model::litter(&d.file_name()) {
             continue; // uploads skip them too
         }
         if m.is_dir() {

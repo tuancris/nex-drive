@@ -10,6 +10,8 @@ pub struct Edit {
     pub hint: String,
     pub secret: bool,
     pub icon: Option<char>,
+    /// Characters that an input method is still composing. They are underlined.
+    pub mark: Option<(usize, usize)>,
     off: f32,
     pub area: R,
 }
@@ -27,6 +29,7 @@ impl Edit {
         self
     }
     pub fn set(&mut self, s: &str) {
+        self.mark = None;
         self.text = s.chars().collect();
         self.at = self.text.len();
         self.sel = self.at;
@@ -98,6 +101,11 @@ impl Edit {
             self.sel = self.at;
         }
     }
+    /// Horizontal position of the character at `n`.
+    #[cfg(target_os = "macos")]
+    pub fn x_of(&self, g: &mut Gfx, n: usize) -> f32 {
+        self.area.x + g.width(&self.shown(n), 14.0, Wt::Normal) - self.off
+    }
     fn shown(&self, n: usize) -> String {
         if self.secret { "•".repeat(n) } else { self.text[..n].iter().collect() }
     }
@@ -141,6 +149,11 @@ impl Edit {
         let s = self.shown(self.text.len());
         let w = g.width(&s, 14.0, Wt::Normal) + 4.0;
         g.text(&s, r(x - self.off, q.y, w, q.h), 14.0, Wt::Normal, Al::L, th.text);
+        if let Some((a, b)) = self.mark.filter(|m| focus && m.0 < m.1 && m.1 <= self.text.len()) {
+            let xa = g.width(&self.shown(a), 14.0, Wt::Normal);
+            let xb = g.width(&self.shown(b), 14.0, Wt::Normal);
+            g.fill(r(x + xa - self.off, q.y + q.h / 2.0 + 9.0, xb - xa, 1.0), th.text);
+        }
         if focus && caret {
             g.fill(r(x + ca - self.off, q.y + 8.0, 1.5, q.h - 16.0), th.text);
         }

@@ -2,6 +2,7 @@
 use crate::doc::{self, Doc};
 use crate::gfx::Pixels;
 use crate::media;
+use crate::win;
 use anyhow::Result;
 use nex_core::local::LocalRemote;
 use nex_core::{Engine, Event, Hooks, Id, Purpose, Remote};
@@ -13,10 +14,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedReceiver;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-
-pub const WM_WAKE: u32 = WM_APP + 1;
 
 pub enum Msg {
     Core(Event),
@@ -43,8 +40,8 @@ type Queue = (Mutex<Vec<(Who, Msg)>>, isize);
 #[derive(Clone)]
 pub struct Post(Arc<Queue>, Who);
 impl Post {
-    pub fn new(h: HWND) -> Self {
-        Post(Arc::new((Mutex::new(vec![]), h.0 as isize)), DEMO)
+    pub fn new(h: win::Win) -> Self {
+        Post(Arc::new((Mutex::new(vec![]), win::number(h))), DEMO)
     }
     /// The same queue, with messages marked as coming from `who`.
     pub fn of(&self, who: Who) -> Self {
@@ -54,9 +51,7 @@ impl Post {
         let mut q = self.0.0.lock();
         q.push((self.1, m));
         if q.len() == 1 {
-            unsafe {
-                let _ = PostMessageW(Some(HWND(self.0.1 as _)), WM_WAKE, WPARAM(0), LPARAM(0));
-            }
+            win::wake(self.0.1);
         }
     }
     pub fn any(&self) -> bool {
@@ -105,7 +100,11 @@ pub struct Config {
 
 pub fn root() -> PathBuf {
     let base = std::env::var_os("NEXDRIVE_DATA").map(PathBuf::from);
-    base.unwrap_or_else(|| PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("NexDrive"))
+    base.unwrap_or_else(|| {
+        let home = |k| PathBuf::from(std::env::var_os(k).unwrap_or_default());
+        let base = if cfg!(target_os = "macos") { home("HOME").join("Library/Application Support") } else { home("LOCALAPPDATA") };
+        base.join("NexDrive")
+    })
 }
 pub fn dir_of(id: i64) -> PathBuf {
     root().join("accounts").join(id.to_string())

@@ -1,5 +1,6 @@
 # After both builds: push main, create the version tag locally, then run with -NotesFile <path>.
 # Only needs git; GitHub Actions creates the release. -CheckOnly works offline.
+# Afterwards run tools/release-macos.sh --upload on a Mac: until then the macOS download link of the new version is missing.
 param([string]$NotesFile, [switch]$CheckOnly)
 $ErrorActionPreference = 'Stop'
 Push-Location "$PSScriptRoot/.."
@@ -51,6 +52,7 @@ try {
         # The tag starts .github/workflows/release.yml.
         git push -q origin $tag
         if ($LASTEXITCODE) { throw 'GitHub release failed' }
+        Write-Host 'Next, on a Mac: tools/release-macos.sh --upload'
     }
 } finally {
     Pop-Location

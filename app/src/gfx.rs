@@ -13,6 +13,15 @@ use windows_numerics::Vector2;
 
 pub use nex_docs::{Al, Pixels, R, r};
 
+pub type Bmp = ID2D1Bitmap;
+pub type TextLayout = IDWriteTextLayout;
+pub type Made<T> = Result<T>;
+/// Width and height in pixels.
+pub fn size_of_bmp(b: &Bmp) -> (f32, f32) {
+    let s = unsafe { b.GetSize() };
+    (s.width, s.height)
+}
+
 trait Rect {
     fn d2d(&self) -> D2D_RECT_F;
 }

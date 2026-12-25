@@ -2,7 +2,7 @@
 use crate::gfx::*;
 use crate::icons;
 use crate::ui::*;
-use crate::{update, win};
+use crate::{own, update, win};
 use accesskit::Role;
 use nex_core::lang::t;
 use nex_core::*;
@@ -56,7 +56,7 @@ impl Ui {
             for s in [
                 t("Không cần tài khoản riêng, không qua máy chủ trung gian", "No extra account, no server in between"),
                 t("Tải song song, tự nối tiếp khi rớt mạng", "Parallel transfers that resume on their own"),
-                t("Đổi máy vẫn còn nguyên thư mục", "Switch PCs and keep your folders"),
+                t("Đổi máy vẫn còn nguyên thư mục", own("Switch PCs and keep your folders", "Switch computers and keep your folders")),
             ] {
                 self.g.icon('\u{E73E}', r(x, y, 20.0, 26.0), 13.0, WHITE);
                 self.g.text(s, r(x + 30.0, y, left - x - 40.0, 26.0), 13.5, Wt::Normal, Al::L, C(0xFFFFFF, 0.88));
@@ -228,10 +228,10 @@ impl Ui {
         }
         if is_doc {
         } else if let Some(b) = bmp {
-            let s = unsafe { b.GetSize() };
+            let s = size_of_bmp(&b);
             // A smaller copy takes the place that the original will have.
-            let k = (area.w / s.width).min(area.h / s.height).min(if full { 1.0 } else { f32::MAX }) * zoom;
-            let (w, h) = (s.width * k, s.height * k);
+            let k = (area.w / s.0).min(area.h / s.1).min(if full { 1.0 } else { f32::MAX }) * zoom;
+            let (w, h) = (s.0 * k, s.1 * k);
             self.g.image(&b, r(area.x + (area.w - w) / 2.0 + pan.0, area.y + (area.h - h) / 2.0 + pan.1, w, h), 1.0);
         } else {
             let (cx, cy) = (self.w / 2.0, self.h / 2.0);
@@ -240,9 +240,9 @@ impl Ui {
                 // Blurred but in its final place, until something better arrives.
                 match self.thumb_of(&it) {
                     Some(b) => {
-                        let s = unsafe { b.GetSize() };
-                        let k = (area.w / s.width).min(area.h / s.height);
-                        let (w, h) = (s.width * k, s.height * k);
+                        let s = size_of_bmp(&b);
+                        let k = (area.w / s.0).min(area.h / s.1);
+                        let (w, h) = (s.0 * k, s.1 * k);
                         self.g.image(&b, r(area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0, w, h), 1.0);
                     }
                     None => self.draw_thumb(&it, r(cx - 160.0, cy - 150.0, 320.0, 240.0), 12.0, 60.0),
@@ -290,14 +290,15 @@ impl Ui {
             }
         }
         self.g.fill(r(0.0, 0.0, self.w, 52.0), C(0x07090D, 0.75));
-        self.icon_btn(r(12.0, 9.0, 34.0, 34.0), '\u{E72B}', t("Đóng (Esc)", "Close (Esc)"), Act::ViewerClose, WHITE);
-        self.g.text(&it.name, r(58.0, 7.0, self.w - 500.0, 20.0), 14.0, Wt::Semi, Al::L, WHITE);
-        self.say(r(58.0, 7.0, self.w - 500.0, 37.0), &it.name);
+        let left = win::caption(self.hwnd).0;
+        self.icon_btn(r(12.0 + left, 9.0, 34.0, 34.0), '\u{E72B}', t("Đóng (Esc)", "Close (Esc)"), Act::ViewerClose, WHITE);
+        self.g.text(&it.name, r(58.0 + left, 7.0, self.w - 500.0 - left, 20.0), 14.0, Wt::Semi, Al::L, WHITE);
+        self.say(r(58.0 + left, 7.0, self.w - 500.0 - left, 37.0), &it.name);
         let mut s = format!("{} · {}", human(it.size), stamp(it.created));
         if !note.is_empty() {
             s += &format!(" · {note}");
         }
-        self.g.text(&s, r(58.0, 27.0, self.w - 500.0, 17.0), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 0.65));
+        self.g.text(&s, r(58.0 + left, 27.0, self.w - 500.0 - left, 17.0), 12.0, Wt::Normal, Al::L, C(0xFFFFFF, 0.65));
         let star = if it.starred {
             ('\u{E735}', t("Bỏ gắn sao", "Unstar"), Act::Star(false))
         } else {
@@ -309,7 +310,7 @@ impl Ui {
             star,
             (icons::SHARE, t("Chia sẻ", "Share"), Act::ShareAsk),
             ('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)),
-            ('\u{E8C8}', t("Sao chép (Ctrl+C)", "Copy (Ctrl+C)"), Act::Copy(false)),
+            ('\u{E8C8}', t(own("Sao chép (Ctrl+C)", "Sao chép (⌘C)"), own("Copy (Ctrl+C)", "Copy (⌘C)")), Act::Copy(false)),
             ('\u{E8E5}', t("Mở bằng app khác", "Open with another app"), Act::ViewerOpen),
         ];
         if self.guest.is_some() {
@@ -321,7 +322,7 @@ impl Ui {
         }
         if is_doc {
             for (i, (g, s, a)) in [
-                ('\u{E71E}', t("Phóng to (Ctrl + lăn chuột)", "Zoom in (Ctrl + wheel)"), Act::ViewerZoom(true)),
+                ('\u{E71E}', t(own("Phóng to (Ctrl + lăn chuột)", "Phóng to (chụm hai ngón)"), own("Zoom in (Ctrl + wheel)", "Zoom in (pinch)")), Act::ViewerZoom(true)),
                 ('\u{E71F}', t("Thu nhỏ", "Zoom out"), Act::ViewerZoom(false)),
             ]
             .into_iter()
@@ -402,7 +403,7 @@ impl Ui {
                 let s = if *create {
                     t(
                         "Tên và nội dung file mới sẽ được mã hoá trước khi rời máy. File đã tải lên trước đó giữ nguyên. Quên mật khẩu này thì không ai lấy lại được dữ liệu, và mã hoá không tắt được.",
-                        "Names and contents of new files are encrypted before they leave this PC. Files already uploaded stay as they are. If you forget this password nobody can recover the data, and encryption cannot be turned off.",
+                        "Names and contents of new files are encrypted before they leave this computer. Files already uploaded stay as they are. If you forget this password nobody can recover the data, and encryption cannot be turned off.",
                     )
                 } else {
                     t("Kho này đã được mã hoá trên máy khác.", "This vault was encrypted on another device.")
@@ -497,7 +498,7 @@ impl Ui {
     fn check(&mut self, c: &nex_core::Check) {
         let th = self.th;
         let bad = c.missing.len() + c.differ.len() + c.gone.len();
-        let q = self.card(540.0, if c.finished && bad + c.unread.len() > 0 { 470.0 } else { 250.0 }, t("So với thư mục trên máy", "Compare with a folder on this PC"));
+        let q = self.card(540.0, if c.finished && bad + c.unread.len() > 0 { 470.0 } else { 250.0 }, t("So với thư mục trên máy", own("Compare with a folder on this PC", "Compare with a folder on this Mac")));
         let (x, w) = (q.x + 24.0, q.w - 48.0);
         self.g.text(&c.path.to_string_lossy(), r(x, q.y + 50.0, w, 22.0), 13.0, Wt::Normal, Al::L, th.sub);
         let y = q.y + 88.0;
@@ -570,7 +571,7 @@ impl Ui {
         };
         head(self, &mut y, t("Giao diện", "Appearance"));
         let cur = self.cfg.theme;
-        self.choice(x, y, &[(t("Theo Windows", "Match Windows"), cur == 0, Act::Theme(0)), (t("Sáng", "Light"), cur == 1, Act::Theme(1)), (t("Tối", "Dark"), cur == 2, Act::Theme(2))]);
+        self.choice(x, y, &[(t(own("Theo Windows", "Theo macOS"), own("Match Windows", "Match macOS")), cur == 0, Act::Theme(0)), (t("Sáng", "Light"), cur == 1, Act::Theme(1)), (t("Tối", "Dark"), cur == 2, Act::Theme(2))]);
         let en = nex_core::lang::is_english();
         self.choice(x + 340.0, y, &[("Tiếng Việt", !en, Act::Lang(false)), ("English", en, Act::Lang(true))]);
         y += 58.0;
@@ -579,20 +580,26 @@ impl Ui {
         let tray = self.cfg.tray.unwrap_or(true);
         self.switch(
             r(x, y, w, 36.0),
-            t("Đóng cửa sổ thì vẫn chạy ở khay hệ thống", "Keep running in the system tray when the window is closed"),
+            t(own("Đóng cửa sổ thì vẫn chạy ở khay hệ thống", "Đóng cửa sổ thì vẫn chạy trên thanh menu"), own("Keep running in the system tray when the window is closed", "Keep running in the menu bar when the window is closed")),
             tray,
             Act::Tray(!tray),
         );
         y += 38.0;
         let auto = win::autostart();
-        self.switch(r(x, y, w, 36.0), t("Mở cùng Windows, ẩn dưới khay", "Start with Windows, hidden in the tray"), auto, Act::Autostart(!auto));
+        self.switch(r(x, y, w, 36.0), t(own("Mở cùng Windows, ẩn dưới khay", "Mở khi đăng nhập máy, ẩn trên thanh menu"), own("Start with Windows, hidden in the tray", "Open at login, hidden in the menu bar")), auto, Act::Autostart(!auto));
         y += 54.0;
 
         head(self, &mut y, t("Thư mục tự sao lưu", "Automatic backup"));
         self.g.para(
             t(
-                "File mới và file đã sửa được tải lên mỗi 5 phút khi NexDrive đang mở hoặc chạy ở khay. Xoá file trên máy không xoá bản trên Telegram.",
-                "New and changed files are uploaded every 5 minutes while NexDrive is open or in the tray. Deleting a file here does not delete the Telegram copy.",
+                own(
+                    "File mới và file đã sửa được tải lên mỗi 5 phút khi NexDrive đang mở hoặc chạy ở khay. Xoá file trên máy không xoá bản trên Telegram.",
+                    "File mới và file đã sửa được tải lên mỗi 5 phút khi NexDrive đang mở hoặc chạy trên thanh menu. Xoá file trên máy không xoá bản trên Telegram.",
+                ),
+                own(
+                    "New and changed files are uploaded every 5 minutes while NexDrive is open or in the tray. Deleting a file here does not delete the Telegram copy.",
+                    "New and changed files are uploaded every 5 minutes while NexDrive is open or in the menu bar. Deleting a file here does not delete the Telegram copy.",
+                ),
             ),
             r(x, y, w, 40.0),
             13.0,

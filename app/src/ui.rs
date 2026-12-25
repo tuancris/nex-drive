@@ -6,6 +6,7 @@ use crate::gfx::*;
 use crate::doc::Doc;
 use crate::docview::DocView;
 use crate::icons;
+use crate::own;
 use crate::theme::{self, Theme, tint};
 use crate::update;
 use crate::win;
@@ -19,8 +20,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedSender;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 pub const TB: f32 = 46.0;
 pub const SW: f32 = 240.0;
@@ -30,8 +29,12 @@ const LINE: f32 = 44.0;
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
     Nothing,
+    // On macOS these buttons belong to the system.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Min,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Max,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Close,
     Nav(View),
     Back,
@@ -210,7 +213,7 @@ pub fn md(icon: char, label: &str, act: Act) -> Option<MenuItem> {
 
 pub struct Viewer {
     pub item: Item,
-    pub bmp: Option<ID2D1Bitmap>,
+    pub bmp: Option<Bmp>,
     pub doc: Option<DocView>,
     pub err: Option<String>,
     /// The original is on screen, not a smaller copy.
@@ -237,7 +240,7 @@ fn shown(it: &Item) -> bool {
 pub enum Thumb {
     Wait,
     No,
-    Yes(ID2D1Bitmap),
+    Yes(Bmp),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -306,7 +309,7 @@ pub struct Guest {
 const GUESTS: Who = -1 << 40;
 
 pub struct Ui {
-    pub hwnd: HWND,
+    pub hwnd: win::Win,
     pub g: Gfx,
     pub th: Theme,
     pub cfg: Config,
@@ -401,7 +404,7 @@ pub struct Ui {
 }
 
 impl Ui {
-    pub fn new(hwnd: HWND, dpi: f32, rt: Handle, demo: bool, start_files: Vec<PathBuf>) -> windows::core::Result<Self> {
+    pub fn new(hwnd: win::Win, dpi: f32, rt: Handle, demo: bool, start_files: Vec<PathBuf>) -> Made<Self> {
         let mut cfg = Config::load();
         cfg.wipe();
         nex_core::lang::set_english(cfg.english.unwrap_or_else(win::default_english));
@@ -1351,6 +1354,7 @@ impl Ui {
                 self.cfg.english = Some(en);
                 self.cfg.save();
                 nex_core::lang::set_english(en);
+                win::relabel(self.hwnd);
                 self.rows_key.0 = 0;
             }
             Act::BackupAdd => {
@@ -1373,7 +1377,10 @@ impl Ui {
                 t("Đăng xuất?", "Sign out?"),
                 t(
                     "File vẫn nằm trên Telegram. Dữ liệu trên máy này, hàng đợi truyền và danh sách thư mục sao lưu sẽ bị xoá.",
-                    "Your files stay on Telegram. Local data, queued transfers and the backup folder list on this PC will be removed.",
+                    own(
+                        "Your files stay on Telegram. Local data, queued transfers and the backup folder list on this PC will be removed.",
+                        "Your files stay on Telegram. Local data, queued transfers and the backup folder list on this Mac will be removed.",
+                    ),
                 ),
                 t("Đăng xuất", "Sign out"),
                 Act::Logout,
@@ -1664,9 +1671,10 @@ impl Ui {
         // Chats only accept real files, which have to be here first. Folders and very large selections are
         // pasted into Explorer, which can fetch them while it copies.
         if items.iter().any(Item::is_folder) || items.iter().map(|i| i.size).sum::<u64>() > COPY_LIMIT {
-            return match crate::drag::copy(e, ids) {
-                Ok(()) => self.toast(true, t("Đã sao chép, dán vào một thư mục trên máy", "Copied. Paste it into a folder on this PC"), None),
-                Err(e) => self.toast(false, &e.message(), None),
+            let post = self.post.of(self.guest.or(self.acc.as_ref().map(|a| a.id)).unwrap_or(DEMO));
+            return match crate::drag::copy(e, ids, post) {
+                Ok(s) => self.toast(true, s, None),
+                Err(e) => self.toast(false, &e, None),
             };
         }
         let mut left: std::collections::VecDeque<_> = items.into_iter().map(|i| (i.id, i.name, i.size)).collect();
@@ -1694,7 +1702,7 @@ impl Ui {
         }
         let ok = if c.picture { crate::media::decode(&c.paths[0], 16384).is_some_and(|p| win::copy_picture(&p)) } else { win::copy_files(&c.paths) };
         if ok {
-            self.toast(true, t("Đã sao chép, bấm Ctrl+V để dán", "Copied. Press Ctrl+V to paste"), None)
+            self.toast(true, t(own("Đã sao chép, bấm Ctrl+V để dán", "Đã sao chép, bấm ⌘V để dán"), own("Copied. Press Ctrl+V to paste", "Copied. Press ⌘V to paste")), None)
         } else {
             self.toast(false, t("Không sao chép được", "Could not copy"), None)
         }
@@ -1731,7 +1739,7 @@ impl Ui {
             }
             v.push(mi(icons::SHARE, t("Chia sẻ…", "Share…"), Act::ShareAsk));
             if one && first.is_folder() {
-                v.push(mi('\u{E930}', t("So với thư mục trên máy…", "Compare with a folder on this PC…"), Act::CheckAsk));
+                v.push(mi('\u{E930}', t("So với thư mục trên máy…", own("Compare with a folder on this PC…", "Compare with a folder on this Mac…")), Act::CheckAsk));
             }
             v.push(None);
             if one {
@@ -1765,6 +1773,7 @@ impl Ui {
     pub fn is_caption(&self, x: f32, y: f32) -> bool {
         y < TB && self.viewer.is_none() && self.modal.is_none() && self.menu.is_none() && !self.hits.iter().any(|h| h.q.has(x, y))
     }
+    #[cfg(windows)]
     pub fn max_rect(&self) -> R {
         r(self.w - 92.0, 0.0, 46.0, 32.0)
     }
@@ -2025,6 +2034,41 @@ impl Ui {
         } else {
             self.scroll_to -= d * 110.0;
             self.clamp();
+        }
+    }
+    /// Finger movement on a trackpad, in DIPs: the content follows it exactly, without easing.
+    #[cfg(target_os = "macos")]
+    pub fn glide(&mut self, dx: f32, dy: f32) {
+        if let Some(d) = self.viewer.as_mut().and_then(|v| v.doc.as_mut()) {
+            (d.x, d.y) = (d.x - dx, d.y - dy);
+        } else if let Some(v) = self.viewer.as_mut() {
+            if v.zoom > 1.0 {
+                v.pan = (v.pan.0 + dx, v.pan.1 + dy);
+            }
+        } else if self.modal.is_some() {
+            self.modal_scroll = (self.modal_scroll - dy).max(0.0);
+        } else if self.panel && self.panel_rect().has(self.m.0, self.m.1) {
+            self.panel_scroll = (self.panel_scroll - dy).max(0.0);
+        } else if self.sharing && self.m.0 >= SW {
+            self.share_scroll = (self.share_scroll - dy).max(0.0);
+        } else if self.m.0 < SW {
+            self.side_scroll = (self.side_scroll - dy).max(0.0);
+        } else {
+            self.scroll_to -= dy;
+            self.clamp();
+            self.scroll = self.scroll_to;
+        }
+    }
+    /// Two fingers moving apart (`k` above 1) or together.
+    #[cfg(target_os = "macos")]
+    pub fn pinch(&mut self, k: f32) {
+        if let Some(d) = self.viewer.as_mut().and_then(|v| v.doc.as_mut()) {
+            d.zoom_by(k);
+        } else if let Some(v) = self.viewer.as_mut() {
+            v.zoom = (v.zoom * k).clamp(1.0, 12.0);
+            if v.zoom <= 1.01 {
+                v.pan = (0.0, 0.0);
+            }
         }
     }
     fn clamp(&mut self) {
@@ -2434,6 +2478,7 @@ impl Ui {
         } else {
             self.welcome();
         }
+        #[cfg(windows)] // macOS draws its own window buttons
         self.caption();
         if self.viewer.is_some() {
             self.layer(1);
@@ -2479,6 +2524,7 @@ impl Ui {
         self.blink.elapsed().as_millis() % 1060 < 530
     }
 
+    #[cfg(windows)]
     fn caption(&mut self) {
         let th = self.th;
         for (i, (g, a)) in [('\u{E8BB}', Act::Close), ('\u{E922}', Act::Max), ('\u{E921}', Act::Min)].into_iter().enumerate() {
@@ -2550,8 +2596,9 @@ impl Ui {
 
     fn sidebar(&mut self) {
         let th = self.th;
-        self.logo(r(14.0, 10.0, 26.0, 26.0));
-        self.g.text("NexDrive", r(50.0, 10.0, 130.0, 26.0), 15.0, Wt::Bold, Al::L, th.text);
+        let x = win::caption(self.hwnd).0;
+        self.logo(r(14.0 + x, 10.0, 26.0, 26.0));
+        self.g.text("NexDrive", r(50.0 + x, 10.0, 130.0, 26.0), 15.0, Wt::Bold, Al::L, th.text);
         if self.guest.is_some() {
             return self.guest_sidebar();
         }
@@ -2672,7 +2719,7 @@ impl Ui {
     fn topbar(&mut self) {
         let th = self.th;
         self.search.hint = t("Tìm file, gõ không dấu cũng được", "Search files").into();
-        let q = r(SW + 16.0, 7.0, (self.w - SW - 330.0).clamp(160.0, 460.0), 34.0);
+        let q = r(SW + 16.0, 7.0, (self.w - SW - 192.0 - win::caption(self.hwnd).1).clamp(160.0, 460.0), 34.0);
         let (f, c) = (self.focus == Field::Search, self.caret());
         self.search.draw(&mut self.g, &th, q, f, c);
         self.ctl(q, Act::Focus(Field::Search), Role::SearchInput, t("Tìm file", "Search files"), None);
@@ -2680,7 +2727,7 @@ impl Ui {
             self.icon_btn(r(q.right() - 32.0, q.y + 4.0, 26.0, 26.0), '\u{E8BB}', t("Xoá tìm kiếm", "Clear search"), Act::ClearSearch, th.sub);
         }
         // Sync status and transfer queue button.
-        let mut x = self.w - 138.0 - 44.0;
+        let mut x = self.w - 44.0 - win::caption(self.hwnd).1;
         let (busy, err) = self.sync.clone();
         let (i, col, tip) = match (&err, busy) {
             (Some(e), _) => ('\u{E783}', th.danger, e.clone()),
@@ -2690,7 +2737,7 @@ impl Ui {
                 th.accent,
                 format!("{} {}", t("Đang tạo ảnh xem nhanh, còn", "Making quick previews, left:"), self.copies),
             ),
-            _ => (icons::SYNCED, th.ok, t("Đã đồng bộ, bấm để kiểm tra lại (F5)", "In sync, click to check again (F5)").into()),
+            _ => (icons::SYNCED, th.ok, t(own("Đã đồng bộ, bấm để kiểm tra lại (F5)", "Đã đồng bộ, bấm để kiểm tra lại (⌘R)"), own("In sync, click to check again (F5)", "In sync, click to check again (⌘R)")).into()),
         };
         self.icon_btn(r(x, 8.0, 32.0, 32.0), i, &tip, Act::Sync, col);
         if self.has_transfers() {
@@ -2952,7 +2999,7 @@ impl Ui {
         }
     }
 
-    pub fn thumb_of(&self, it: &Item) -> Option<ID2D1Bitmap> {
+    pub fn thumb_of(&self, it: &Item) -> Option<Bmp> {
         match self.thumbs.get(&it.id) {
             Some((Thumb::Yes(b), _)) => Some(b.clone()),
             _ => None,
@@ -3105,7 +3152,7 @@ impl Ui {
             vec![('\u{E7A7}', t("Khôi phục", "Restore"), Act::Restore), ('\u{E74D}', t("Xoá vĩnh viễn", "Delete forever"), Act::PurgeAsk)]
         } else {
             vec![
-                ('\u{E8C8}', t("Sao chép (Ctrl+C)", "Copy (Ctrl+C)"), Act::Copy(false)),
+                ('\u{E8C8}', t(own("Sao chép (Ctrl+C)", "Sao chép (⌘C)"), own("Copy (Ctrl+C)", "Copy (⌘C)")), Act::Copy(false)),
                 ('\u{E896}', t("Tải xuống", "Download"), Act::Download(false)),
                 (icons::SHARE, t("Chia sẻ", "Share"), Act::ShareAsk),
                 if starred {

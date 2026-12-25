@@ -1,13 +1,11 @@
 //! Lays out and draws a [`Doc`]. Positions are in document units; one transform turns them into the zoomed view.
 use crate::doc::*;
-use crate::gfx::{Al, C, Gfx, Pixels, R, Wt, r};
+use crate::gfx::{Al, Bmp, C, Gfx, Pixels, R, TextLayout, Wt, r};
 use std::collections::HashMap;
 use std::time::Instant;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 
 enum Op {
-    Text(IDWriteTextLayout, f32, f32, u32),
+    Text(TextLayout, f32, f32, u32),
     Fill(R, u32, Form),
     Stroke(R, u32, f32, Form),
     Line(f32, f32, f32, f32, u32, f32),
@@ -46,8 +44,8 @@ pub struct DocView {
     tops: Vec<f32>,
     ops: Vec<Vec<Op>>,
     slides: HashMap<usize, Vec<Op>>,
-    bmps: HashMap<usize, Option<ID2D1Bitmap>>,
-    pages: HashMap<usize, (u32, Option<ID2D1Bitmap>)>,
+    bmps: HashMap<usize, Option<Bmp>>,
+    pages: HashMap<usize, (u32, Option<Bmp>)>,
     asked: Vec<(usize, u32)>,
     /// Characters per row, then (line, first character, end) of each row.
     wrap: (usize, Vec<(usize, usize, usize)>),
@@ -435,7 +433,7 @@ fn wrap(lines: &[String], cols: usize) -> Vec<(usize, usize, usize)> {
     v
 }
 
-fn paint(g: &mut Gfx, ops: &[Op], x: f32, y: f32, bmps: &HashMap<usize, Option<ID2D1Bitmap>>) {
+fn paint(g: &mut Gfx, ops: &[Op], x: f32, y: f32, bmps: &HashMap<usize, Option<Bmp>>) {
     let at = |q: &R| r(q.x + x, q.y + y, q.w, q.h);
     let rad = |q: &R| q.w.min(q.h) * 0.14;
     for o in ops {
@@ -496,7 +494,7 @@ fn para(g: &mut Gfx, p: &Para, w: f32) -> (f32, Vec<Op>) {
     } else if p.first < 0.0 {
         x = (p.left + p.first).max(0.0);
     } else if p.first > 0.0 && head.size > 0.0 {
-        // DirectWrite has no first line indent; em spaces come close.
+        // The layouts have no first line indent; em spaces come close.
         let n = (p.first / head.size).round() as usize;
         runs.to_mut().insert(0, Run { text: "\u{2003}".repeat(n.min(40)), under: false, strike: false, ..head });
     }

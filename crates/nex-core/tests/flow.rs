@@ -607,7 +607,7 @@ async fn small_copies_travel_in_encrypted_packs() {
 
     // Rebuilding keeps the copies, and packs disappear together with their files.
     b.e.send(Cmd::Rebuild);
-    b.until("rebuilt", |d| d.ls(View::Photos).len() == 40 && store(d, "p31.jpg").is_some()).await;
+    b.until("rebuilt", |d| d.ls(View::Photos).len() == 40 && d.ls(View::Search("p31.jpg".into())).first().is_some_and(|i| d.e.inner.store.preview(&i.id).unwrap().is_some())).await;
     b.synced().await;
     a.e.send(Cmd::Do(vec![Op::Purge { ids: vec![a.id("Wedding")] }]));
     a.until("packs deleted", |_| !msgs(&r).iter().any(|m| m.1.contains("\"pack\""))).await;
@@ -719,4 +719,27 @@ fn older_versions_skip_new_operations() {
     let s = serde_json::to_string(&p).unwrap();
     assert_eq!(s, r#"{"o":"pv","msg":7,"enc":true,"items":[["abc",1,2,3,4]]}"#);
     assert_eq!(serde_json::from_str::<Op>(&s).unwrap(), p);
+}
+
+/// Finder's own files stay on the Mac, and names look the same everywhere however the disk spells them.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn names_from_a_mac() {
+    let tmp = TempDir::new().unwrap();
+    let r = Arc::new(LocalRemote::open(tmp.path().join("chan"), 4000).unwrap());
+    let a = dev(&tmp.path().join("a"), &r);
+    let src = tmp.path().join("A\u{309}nh");
+    put(&src, "tie\u{302}\u{301}ng.txt", b"one");
+    put(&src, ".DS_Store", b"view settings");
+    put(&src, "._x.txt", b"attributes");
+    a.e.send(Cmd::Upload { paths: vec![src.clone()], parent: String::new() });
+    a.until("uploaded", |d| d.ls(View::Search("tieng".into())).len() == 1).await;
+    a.idle().await;
+    assert_eq!(a.root(), ["\u{1EA2}nh"]);
+    let id = a.id("\u{1EA2}nh");
+    let names: Vec<_> = a.ls(View::Folder(id.clone())).into_iter().map(|i| i.name).collect();
+    assert_eq!(names, ["ti\u{1EBF}ng.txt"]);
+    a.e.send(Cmd::Check { folder: id, path: src });
+    let Event::Check(c) = a.event(|e| matches!(e, Event::Check(c) if c.finished)).await else { panic!() };
+    assert!(c.all_there(), "{c:?}");
 }

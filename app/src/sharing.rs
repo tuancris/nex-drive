@@ -346,7 +346,7 @@ impl Ui {
             r(x + cw + 12.0, y, cw, 122.0),
             icons::LOCK,
             t("Link NexDrive", "NexDrive link"),
-            t("File gốc, được mã hoá. Người nhận mở bằng app NexDrive trên Windows hoặc Android.", "Original files, encrypted. People open it in the NexDrive app for Windows or Android."),
+            t("File gốc, được mã hoá. Người nhận mở bằng app NexDrive trên Windows, macOS hoặc Android.", "Original files, encrypted. People open it in the NexDrive app for Windows, macOS or Android."),
             !o.album,
             Act::ShareKind(false),
         );

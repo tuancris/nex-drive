@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleLocalizations</key><array><string>en</string><string>vi</string></array>
+    <key>CFBundleDisplayName</key><string>NexDrive</string>
+    <key>CFBundleExecutable</key><string>NexDrive</string>
+    <key>CFBundleIdentifier</key><string>io.github.tuancris.nexdrive</string>
+    <key>CFBundleIconFile</key><string>nexdrive.icns</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>NexDrive</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.0.0</string>
+    <key>CFBundleVersion</key><string>0.0.0</string>
+    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <key>NSHumanReadableCopyright</key><string>Copyright 2026 tuancris. Apache License 2.0.</string>
+    <key>NSDesktopFolderUsageDescription</key><string>To upload files you choose here, and to save downloads here.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>To upload files you choose here, and to save downloads here.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>To save downloads here, and to upload files you choose.</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>To upload files you choose here, and to save downloads here.</string>
+    <key>NSNetworkVolumesUsageDescription</key><string>To upload files you choose here, and to save downloads here.</string>
+    <!-- Files can be dropped on the Dock icon, but NexDrive never offers itself in "Open with". -->
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>File or folder to upload</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>None</string>
+            <key>LSItemContentTypes</key>
+            <array><string>public.data</string><string>public.folder</string></array>
+        </dict>
+    </array>
+</dict>
+</plist>

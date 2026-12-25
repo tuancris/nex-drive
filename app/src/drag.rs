@@ -3,6 +3,7 @@
 //! The files are "virtual": the target gets a list of names first and pulls the contents as streams, straight from
 //! Telegram. The data object lives in the multithreaded apartment while the drag itself runs on the UI thread, so
 //! the target's reads arrive on background threads and the window never freezes, however large the file is.
+use nex_core::lang::t;
 use nex_core::reader::Reader;
 use nex_core::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -305,9 +306,11 @@ pub fn run(engine: Arc<Engine>, ids: Vec<Id>) -> Result<()> {
     unsafe { DoDragDrop(&data, &src, DROPEFFECT_COPY, &mut eff) }.ok()
 }
 
-/// The same files on the clipboard, for pasting into Explorer.
-pub fn copy(engine: Arc<Engine>, ids: Vec<Id>) -> Result<()> {
-    unsafe { OleSetClipboard(&object(engine, ids)?) }
+/// The same files on the clipboard, for pasting into Explorer. Returns what to tell the user.
+pub fn copy(engine: Arc<Engine>, ids: Vec<Id>, _: crate::account::Post) -> std::result::Result<&'static str, String> {
+    let put = || unsafe { OleSetClipboard(&object(engine, ids)?) };
+    put().map_err(|e| e.message())?;
+    Ok(t("Đã sao chép, dán vào một thư mục trên máy", "Copied. Paste it into a folder on this PC"))
 }
 
 #[cfg(test)]

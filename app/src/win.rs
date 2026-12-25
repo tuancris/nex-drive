@@ -1,5 +1,5 @@
 //! Win32 window: custom frame, events, system tray, single instance, drag and drop, file pickers, clipboard.
-use crate::account::{WM_WAKE, root};
+use crate::account::root;
 use crate::{a11y, drag};
 use crate::ui::{Act, Field, Ui};
 use nex_core::Cmd;
@@ -34,6 +34,8 @@ const TICK: usize = 1;
 const TICK_MS: u32 = 120;
 /// Nothing needs drawing while the window is hidden in the tray.
 const TICK_HIDDEN_MS: u32 = 1000;
+/// The core has something to say, see [`wake`].
+const WM_WAKE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
 const WM_DRAG_OUT: u32 = WM_APP + 3;
 
@@ -42,6 +44,24 @@ const WM_DRAG_OUT: u32 = WM_APP + 3;
 fn with<T>(f: impl FnOnce(&mut Ui) -> T) -> Option<T> {
     UI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.as_mut().map(f)))
 }
+
+/// The window, as the shared code knows it.
+pub type Win = HWND;
+/// Space that the window buttons take at the left and right of the title bar.
+pub fn caption(_: Win) -> (f32, f32) {
+    (0.0, 138.0)
+}
+/// From any thread: makes the window look at its messages. `h` is the window as a number.
+pub fn wake(h: isize) {
+    unsafe {
+        let _ = PostMessageW(Some(HWND(h as _)), WM_WAKE, WPARAM(0), LPARAM(0));
+    }
+}
+pub fn number(h: Win) -> isize {
+    h.0 as isize
+}
+/// The language changed. Everything here asks for its text when it is shown.
+pub fn relabel(_: Win) {}
 
 pub fn redraw(h: HWND) {
     unsafe {

@@ -1,6 +1,6 @@
-"""Redraw the NexDrive icon and the installer image: python assets/make_icon.py"""
+"""Redraw the NexDrive icon and the installer image (Windows, for its fonts): python assets/make_icon.py"""
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 N = 1024
 a, b = (0x2F, 0x6B, 0xFF), (0x12, 0xAF, 0xC0)
@@ -20,6 +20,15 @@ im.putalpha(m)
 out = Path(__file__).parent
 im.resize((256, 256), Image.LANCZOS).save(out / "nexdrive.png")
 im.save(out / "nexdrive.ico", sizes=[(s, s) for s in (16, 20, 24, 32, 48, 64, 128, 256)])
+
+# macOS: the same icon with the margin and soft shadow that the Dock and Finder expect.
+body = im.resize((824, 824), Image.LANCZOS)
+shade = Image.new("L", (N, N))
+shade.paste(body.getchannel("A").point(lambda v: v * 3 // 10), (100, 112))
+mac = Image.new("RGBA", (N, N))
+mac.putalpha(shade.filter(ImageFilter.GaussianBlur(12)))
+mac.alpha_composite(body, (100, 100))
+mac.save(out / "nexdrive.icns")
 
 # Side image for the installer's welcome page (164x314 at 100% scale, drawn at twice the size for sharp screens).
 W, H = 328, 628

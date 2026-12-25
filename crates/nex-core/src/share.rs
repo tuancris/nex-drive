@@ -660,8 +660,8 @@ impl Inner {
     async fn run_link(self: &Arc<Self>, s: &Share, there: &Arc<dyn Remote>) -> Result<()> {
         let key = key_of(&s.key).ok_or_else(|| anyhow!("key"))?;
         let hello = t(
-            "🔐 File ở đây đã được mã hoá. Để xem, hãy mở đường link bạn nhận được bằng ứng dụng NexDrive (Windows, Android):",
-            "🔐 The files here are encrypted. To see them, open the link you were given in the NexDrive app (Windows, Android):",
+            "🔐 File ở đây đã được mã hoá. Để xem, hãy mở đường link bạn nhận được bằng ứng dụng NexDrive (Windows, macOS, Android):",
+            "🔐 The files here are encrypted. To see them, open the link you were given in the NexDrive app (Windows, macOS, Android):",
         );
         let hello = format!("{hello}\nhttps://github.com/tuancris/nex-drive/releases/latest");
         match self.call(Kind::Send, || there.send_text(&hello, rid(&s.id, "hello", 0))).await {
